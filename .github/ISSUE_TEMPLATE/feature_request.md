@@ -1,21 +1,20 @@
 ---
-name: Feature request
-about: Suggest an idea or improvement
+name: 功能建议
+about: 有个想法或改进建议
 title: ""
 labels: enhancement
 assignees: ""
 ---
 
-**The problem**
+**想解决的问题**
 
-<!-- What can't you do today, or what's awkward? -->
+<!-- 现在做不到什么，或者哪里用着别扭？ -->
 
-**What you'd like**
+**希望做成什么样**
 
-<!-- The change you'd like to see. -->
+<!-- 描述一下想要的改动。 -->
 
-**Alternatives you've considered**
+**考虑过的替代办法**
 
-<!-- Optional. Note: the core client (ilink.py) is standard-library
-only by design — proposals that need a new runtime dependency are
-unlikely to be adopted. -->
+<!-- 可选。提醒：核心客户端（ilink.py）按设计只用标准库，
+需要新增运行时依赖的方案大概率不会采纳。 -->

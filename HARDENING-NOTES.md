@@ -1,79 +1,70 @@
-# Security hardening notes for this bundle
+# 安全加固说明
 
-This bundle is a best-effort hardening of the supplied 1.3.2 source snapshot
-(base archive commit marker: `1c3d84872685a18c15b3688a93b1316d3eb59faa`).
-Bundle revision: `3-p6` (r3-p2 version display, r3-p1 P1 items, r2-p0 send-side authorization, plus the diagnostic item below). It is not a formal security certification and does not
-prove the absence of backdoors.
+这个包是在上游 1.3.2 源码快照基础上做的安全加固版本
+（基线标记：`1c3d84872685a18c15b3688a93b1316d3eb59faa`）。
+当前修订：`3-p6`（包含 r3-p2 版本显示、r3-p1 的 P1 项、
+r2-p0 发送侧授权，以及下面的诊断项）。
+这不是正式的安全认证，也不保证不存在后门，部署前请自行审阅。
 
-## Changes
+## 改动清单
 
-- r3-p6: inbound media download retry. Poll makes one attempt; on
-  failure the item is persisted as a task under
-  `$ILINK_DATA_DIR/download_tasks/` (0600; holds aes_key/CDN URL, never
-  logged, send-refused like other bridge state) and a detached
-  `download-worker` retries in the background up to 99 attempts per
-  round with backoff (5/10/20/30/45s, then 60s), so polling -- and the
-  owner's "停止重试" -- is never blocked. The owner is proactively
-  notified once after the 3rd failed attempt and asked after 99
-  whether to run another 99 (later rounds skip the 3rd-attempt
-  notice). Exact owner phrases 停止重试/继续重试/不用了 are recognized
-  in poll only while a matching task exists. On success a synthetic
-  entry is queued in `download_done.json`; the hook script merges it
-  into pending each round (`download-done-merge`) to wake the worker.
+- r3-p6：入站媒体下载重试。poll 只尝试一次；失败后把任务落盘到
+  `$ILINK_DATA_DIR/download_tasks/`（0600；里面有 aes_key 和 CDN
+  地址，绝不写日志，发送侧也按桥状态文件拒绝外发），由独立的
+  `download-worker` 在后台重试，每轮最多 99 次，间隔退避
+  （5/10/20/30/45 秒，之后固定 60 秒），不阻塞轮询，也不阻塞
+  主人发「停止重试」。第 3 次失败后主动微信通知主人一次；99 次
+  仍失败则微信询问是否再重试 99 次（后续轮次不再发第 3 次失败
+  通知）。「停止重试 / 继续重试 / 不用了」只在存在对应任务时
+  才在 poll 层识别。成功后生成一条合成记录写入
+  `download_done.json`，hook 脚本每轮用 `download-done-merge`
+  合并进待处理队列并唤醒 worker。
+- r3-p5：大媒体（≥1MB）并行分片下载，512KB 一片、每片可重试，
+  不支持 Range 时回退顺序续传；单流下载曾实测在接近完成时被
+  CDN 截断。
+- r3-p4：诊断日志同时记录每次媒体下载的结果（原因类别、大小、
+  只记 URL 主机名，绝不记完整 URL 和查询串）。
+- r3-p3：脱敏入站诊断日志（`inbound_diag.log`，0600，大小有上限），
+  只记消息结构——消息/条目类型、键名、文件扩展名、是否有
+  aes key / 下载地址。绝不记发送者或消息 ID、正文、文件名、
+  URL、token。加这个是为了定位入队前消失的入站文件消息。
+- r3-p1：所有网络响应（媒体下载、iLink 接口、登录重定向、
+  版本/更新拉取、daemon 示例回复）都分块读取并设硬上限；
+  声明大小超限的媒体直接拒绝不读，谎报或无休止的响应体读到
+  上限+1 字节就停，不会先把内存吃满再做大小检查。
+- r3-p1：入站文件扩展名白名单清洗（文档和媒体类型保留扩展名；
+  脚本、可执行文件和其它一律另存为 `.bin`），原始文件名仍会
+  如实报告。
+- r2-p0：出站命令拒绝 `owner_ids` 名单外的收件人，拒绝发送
+  敏感本地文件（session/owner/contacts/chatlog、`.env`、
+  密钥材料、凭证目录），并解析符号链接后再判断。
+- 协议下发的媒体和登录重定向 URL 只允许 `*.weixin.qq.com`
+  下的 HTTPS 主机；拒绝非标准端口、userinfo、fragment 和
+  跳出白名单的重定向。腾讯若更换官方 CDN 主机，白名单可能
+  需要调整；没有核实域名前不要放宽。
+- 远程自更新默认禁用。`update-to` 需要显式设置
+  `ILINK_ENABLE_REMOTE_UPDATES=1`，并核对 Release 说明里
+  `ilink.py` 的 SHA-256。这个哈希不是签名，也不是独立信任锚，
+  只能发现与同一 Release 公布值不一致的情况。部署约定是
+  完全不用远程自更新：更新靠主人提供单独审核过的加固 ZIP，
+  核对 SHA-256 后手动替换代码、保留数据目录。
+- 桥和媒体目录权限 0700；登录二维码图片 0600，登录成功后删除。
+- hook 状态/队列文件使用 `umask 077` 和收紧的权限。
+- 示例 daemon 不再记录消息正文和发送者标识。
+- `AGENTS.md` 里写明了不可信内容和重大操作确认规则，降低
+  间接提示注入和数据外泄风险。这些是部署约定，不是硬沙箱；
+  真正的工具隔离取决于运行环境的权限配置。
 
-- r3-p5: large inbound media (>=1MB) downloads in parallel 512KB byte
-  ranges with per-range retry, falling back to sequential resume;
-  single-stream CDN downloads were observed truncating near completion.
-- r3-p4: diagnostic log also records every media-download outcome
-  (reason category, sizes, URL hostname only -- never full URL/query).
-- r3-p3: desensitized inbound diagnostic log (`inbound_diag.log`, 0600,
-  size-capped) recording message structure only -- message/item types,
-  key names, file extension, presence of aes key / download URL. Never
-  sender or message ids, message text, file names, URLs, or tokens.
-  Added to locate inbound file messages that vanish before queueing.
+## 已知局限
 
-- r3-p1: all network responses (media download, iLink API, login
-  redirect, GitHub version/update fetches, daemon LLM reply) are read in
-  chunks with hard size caps; a declared-oversize media body is refused
-  without being read, and an endless/lying body stops at cap+1 bytes
-  instead of exhausting memory before the size check.
-- r3-p1: inbound file extensions are whitelist-sanitized (documents and
-  media types keep their extension; scripts, executables and anything
-  else are saved as `.bin`). The original file name is still reported.
-- r2-p0: outbound commands refuse recipients outside `owner_ids` and
-  refuse to send sensitive local files (session/owner/contacts/chatlog,
-  `.env`, key material, credential directories), resolving symlinks.
-
-- Restrict protocol-provided media and login redirect URLs to HTTPS hosts under
-  `*.weixin.qq.com`; reject non-standard ports, userinfo, fragments and redirects
-  outside the allowlist. The allowlist may need adjustment if Tencent changes
-  its official iLink CDN hosts; do not widen it without verifying the domain.
-- Disable remote self-updates by default. `update-to` requires the explicit
-  `ILINK_ENABLE_REMOTE_UPDATES=1` opt-in and a Release-note SHA-256 for `ilink.py`.
-  This hash is not a signature and is not an independent trust anchor; it only
-  detects mismatch against the hash published in the same GitHub release.
-  The Muse deployment contract forbids remote self-update entirely.
-- Set bridge and media directories to mode 0700; QR images to 0600 and remove
-  them after successful login.
-- Apply `umask 077` and restrictive permissions to Muse hook state/queue files.
-- Stop the example daemon from logging message bodies or sender identifiers.
-- Add explicit untrusted-content and consequential-action rules to `AGENTS.md`
-  to reduce indirect prompt-injection and data-exfiltration risk. These are
-  agent policy instructions, not a hard sandbox; actual tool isolation depends
-  on Muse runtime permissions.
-
-## Important limitations
-
-- No independent signed-release verification is implemented. Do not enable
-  `ILINK_ENABLE_REMOTE_UPDATES` for normal use.
-- The WeChat host allowlist is intentionally strict. If official Tencent
-  responses use a different host, the operation will fail closed; verify the
-  host independently before adding it.
-- Python dependencies are not fully reproducibly locked because the upstream
-  project has a single unpinned `cryptography` requirement. Pinning without
-  selecting and testing a platform-compatible version could break deployment.
-- Docker runtime user was not changed because bind-mounted data ownership is
-  deployment-specific and a hard-coded UID could make the user's volume
-  unwritable. Muse-hook deployment does not require Docker.
-- Prompt-injection instructions do not replace operating-system isolation.
-  Use a dedicated runtime account and least-privilege tool permissions.
+- 没有独立的签名发布校验。日常使用不要开启
+  `ILINK_ENABLE_REMOTE_UPDATES`。
+- 微信主机白名单故意定得很严。官方响应若用了别的域名，
+  操作会直接失败（fail closed）；加域名前请先独立核实。
+- Python 依赖没有完全锁定版本，因为上游只有一个未固定版本的
+  `cryptography`。没选定并实测平台兼容版本就贸然锁定，
+  可能把部署弄坏。
+- Docker 运行用户没有改：绑定挂载的数据归属因部署而异，
+  写死 UID 可能让数据卷不可写。hook 部署不需要 Docker。
+- 提示注入方面的约定不能替代操作系统隔离。请用专用运行账号
+  和最小权限的工具配置。

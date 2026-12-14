@@ -1,33 +1,32 @@
 ---
-name: Bug report
-about: Something doesn't work the way it should
+name: 报 bug
+about: 有东西不工作，或者行为不对
 title: ""
 labels: bug
 assignees: ""
 ---
 
-**What happened**
+**发生了什么**
 
-<!-- A clear description of the bug. -->
+<!-- 简单说清问题。 -->
 
-**What you expected instead**
+**期望是什么**
 
-**How to reproduce**
+**怎么复现**
 
 1.
 2.
 
-**Environment**
+**环境**
 
-- Driver: hook (Muse) / daemon / Docker
-- Python version:
-- OS:
+- 驱动方式：hook / daemon / Docker
+- Python 版本：
+- 操作系统：
 
-**Relevant logs**
+**相关日志**
 
-<!-- Paste the relevant lines. ⚠️ Remove tokens, session data, QR
-codes and user IDs first — session.json contents are a login
-credential, never paste them anywhere. -->
+<!-- 贴相关几行即可。⚠️ 先去掉 token、session 数据、二维码
+和用户 ID——session.json 的内容是登录凭证，绝不要贴到任何地方。 -->
 
 ```
 ```

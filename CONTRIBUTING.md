@@ -1,55 +1,46 @@
-# Contributing
+# 参与贡献
 
-Thanks for your interest. This is a small, single-maintainer project —
-contributions are welcome, and keeping them small and focused is what
-gets them merged.
+谢谢关注。这是个小项目，维护的人不多，改动小而聚焦的更容易合进来。
 
-> 中文读者：流程就是下面这些——先跑通、提 PR 前先开 issue 聊大改动、
-> 核心客户端只用标准库、绝不要提交数据目录（里面是登录凭证）。
-
-## Set up
+## 本地跑起来
 
 ```bash
-git clone https://github.com/gfydfhcf/wechat-ilink-muse-bridge
+git clone https://github.com/jaml87/wechat-ilink-muse-bridge
 cd wechat-ilink-muse-bridge
-pip install -r requirements.txt     # only hard dependency: cryptography
+pip install -r requirements.txt     # 唯一硬依赖：cryptography
 export ILINK_DATA_DIR=/tmp/ilink-dev-data
-python3 ilink.py qrcode             # then: python3 ilink.py login <id>
+python3 ilink.py qrcode             # 然后：python3 ilink.py login <id>
 ```
 
-Python 3.10+. For the drivers, see `AGENTS.md` (Muse hook setup) and
-`daemon.py` (standalone).
+需要 Python 3.10+。两种驱动的说明：hook 部署看 `AGENTS.md`，
+独立守护进程看 `daemon.py`。
 
-## Run the tests
+## 跑测试
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-All tests are offline — network and CDN behavior is mocked. Every
-change should keep the whole suite green, and bug fixes should come
-with a test that fails without the fix.
+测试全部离线跑，网络和 CDN 行为都是模拟的。每次改动请保证
+整套测试全绿；修 bug 最好带一个「没这个修复就会失败」的用例。
 
-## Ground rules
+## 几条规矩
 
-- **The core client stays dependency-free.** `ilink.py` uses only the
-  Python standard library, plus `cryptography` for the media CDN's
-  AES. New runtime dependencies will not be merged.
-- **Never commit the data directory.** `session.json` in it is a login
-  credential (see `SECURITY.md`). Strip tokens and user IDs from any
-  logs or screenshots you attach.
-- **The protocol traps are documented in code comments for a reason**
-  (the two enum/encoding mismatches around media upload, the
-  message-vs-media type tables). If you touch that code, keep the
-  comments accurate.
-- **One topic per pull request.** For anything larger than a small
-  fix, open an issue first so the direction can be agreed before you
-  write the code.
-- Match the existing style: comments explain *why*, commit messages
-  say what changed and why.
+- **核心客户端不加依赖。** `ilink.py` 只用 Python 标准库，
+  外加媒体 CDN 的 AES 需要的 `cryptography`。新增运行时
+  依赖的改动不会合。
+- **绝不要提交数据目录。** 里面的 `session.json` 是登录凭证
+  （见 `SECURITY.md`）。贴日志或截图前，先把 token 和用户 ID
+  抹掉。
+- **协议坑在代码注释里写明是有原因的**（媒体上传两处枚举/编码
+  不一致、消息与媒体类型对照表等）。动那块代码时，请保持
+  注释准确。
+- **一个 PR 只做一件事。** 比小修复大的改动，先开 issue 把
+  方向聊定，再写代码。
+- 风格跟现有代码保持一致：注释说明为什么，提交信息写清
+  改了什么、为什么改。
 
-## Reporting bugs
+## 报 bug
 
-Use the bug report template, and include your driver (hook / daemon /
-Docker), Python version, and the relevant log lines — with tokens and
-session data removed.
+用仓库的 bug 模板，写明驱动方式（hook / daemon / Docker）、
+Python 版本和相关日志——贴之前记得去掉 token 和 session 数据。

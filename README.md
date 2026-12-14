@@ -7,14 +7,14 @@
 
 [中文](README.md) | [English](README.en.md) | [日本語](README.ja.md)
 
-**把 Muse（Meta 的个人 AI 助理）接进微信。**
+**把你的个人助理接进微信。**
 
 基于腾讯官方 iLink / ClawBot 协议（`ilinkai.weixin.qq.com`），扫码授权后，
-你的 Muse 分身就能在微信里实时收发消息：你发微信，它秒回；它也能
+你的助理就能在微信里实时收发消息：你发微信，它秒回；它也能
 主动给你推送提醒（快递、服务器告警、日程……），实现 App + 微信双通道。
 
 核心客户端 `ilink.py` 不依赖任何框架，单独拿走就是一个极简 iLink 客户端；
-仓库同时给出两种长轮询接法：独立 `daemon.py`，和生产在用的 Muse hook 方案。
+仓库同时给出两种长轮询接法：独立 `daemon.py`，和生产在用的 hook 方案。
 
 <p align="center">
   <img src="docs/demo-chat-1.jpg" alt="真实使用截图：日常对话与发送视频" width="300">
@@ -26,13 +26,13 @@
 
 - [wechat-ilink-grokbot-bridge](https://github.com/JiahaoZhang2001/wechat-ilink-grokbot-bridge)（JiahaoZhang2001）— Grok Bot 改编版：`ilink.py` 不动，只加 driver 层，用签名 webhook 唤醒 Grok Bot 回复
 
-## 在 Muse 里快速部署
+## 快速部署
 
 **安全加固分发包说明：** 如果你拿到的是本仓库的安全加固 ZIP，请把 ZIP
-直接提供给 Muse，并要求它只按 ZIP 内的 [`AGENTS.md`](AGENTS.md) 部署。
-不要让 Muse 重新从 GitHub 下载上游 `main`，否则会绕过本包的本地安全修复。
+直接交给部署者，并要求只按 ZIP 内的 [`AGENTS.md`](AGENTS.md) 部署。
+不要重新从 GitHub 下载上游 `main`，否则会绕过本包的本地安全修复。
 
-把这句话和 ZIP 一起发给你的 Muse：
+部署时可以这样交代：
 
 ```
 请使用我提供的 wechat-ilink-muse-bridge 安全加固 ZIP，严格按照 ZIP 内 AGENTS.md 部署；不要从 GitHub 重新下载或覆盖源码。
@@ -47,7 +47,7 @@
 部署完成后还有一个日常流程值得知道：**添加新发信人**。名单外的人
 （比如你自己的另一个微信号）给机器人发消息时不会被理会，但其 ID
 会记进 `data/unknown_senders.json`（待批名单）。想放行时，直接在
-Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把待批 ID
+主聊天里说一句"把待批名单里的加进白名单"，助理会把待批 ID
 连同出现次数列给你确认，再写入 `owner.json`，下一轮轮询即生效。
 批准只能从主聊天发起——微信对话里说得再好听也不算数，这是防陌生人
 把自己"聊进"白名单的锁。
@@ -126,11 +126,11 @@ Muse 的主聊天里说一句"把待批名单里的加进白名单"，它会把�
 
 GitHub 上 iLink 项目已经不少：SDK 类（[corespeed-io/wechatbot](https://github.com/corespeed-io/wechatbot)、
 [epiral/weixin-bot](https://github.com/epiral/weixin-bot)）给开发者当库用；
-Claude Code 类（[crazynomad/weixin-claude-bot](https://github.com/crazynomad/weixin-claude-bot)）
+编程工具类（[crazynomad/weixin-claude-bot](https://github.com/crazynomad/weixin-claude-bot)）
 是拿微信遥控编程工具。
 
-这个仓库接的是 **Muse 个人助理本体**——一个有长期记忆、会管目标和
-提醒、能主动汇报的助理，而不是一个编程 CLI 或裸 LLM API。所以它的
+这个仓库接的是**个人助理本体**——一个有长期记忆、会管目标和
+提醒、能主动汇报的助理，而不是一个编程 CLI 或裸接口。所以它的
 重点不在“库设计”，而在**一个真实助理跑在微信上会踩的坑**：连发合并、
 防重复发送、过期单次提醒、消息队列至少一次、可能重复、绝不静默丢失。欢迎对着抄。
 
@@ -152,7 +152,7 @@ Claude Code 类（[crazynomad/weixin-claude-bot](https://github.com/crazynomad/w
 | 方式 | 适合 | 入口 |
 | --- | --- | --- |
 | 独立守护进程（示例） | 任何服务器/VPS | `daemon.py` |
-| Muse hook | Muse 运行时（生产在用） | `examples/muse-hook/` |
+| hook 驱动 | 助理运行时（生产在用） | `examples/muse-hook/` |
 
 > 注：`daemon.py` 是**示例驱动**，为展示协议与最小可运行实现而写：处理完成
 > 后才提交游标，崩溃或 handler 异常的窗口内同一批消息会被重投（至少一次、
@@ -184,19 +184,19 @@ python3 daemon.py --echo
 # 之后给机器人发条微信试试——连发两条，只会收到一条合并回复
 ```
 
-想让回复来自大模型（OpenAI 兼容接口，OpenAI / DeepSeek / 通义 / Moonshot / 本地 Ollama 都行），换 `--llm` 模式，配置走环境变量：
+想让回复走外部接口（OpenAI 兼容接口都行），换 `--llm` 模式，配置走环境变量：
 
 ```bash
 LLM_API_KEY=sk-... python3 daemon.py --llm
-# 可选：LLM_BASE_URL（默认 https://api.openai.com/v1）、LLM_MODEL（默认 gpt-4o-mini）、LLM_SYSTEM_PROMPT
+# 可选：LLM_BASE_URL、LLM_MODEL、LLM_SYSTEM_PROMPT
 ```
 
-`--llm` 是示例 handler：带每用户最近 10 条上下文、纯标准库实现。需要工具调用/长期记忆的 Agent 接法见 `examples/muse-hook/`。
+`--llm` 是示例 handler：带每用户最近 10 条上下文、纯标准库实现。需要工具调用/长期记忆的接法见 `examples/muse-hook/`。
 
 也可以用 Docker 部署——这条路线主要面向**在自己 VPS / NAS 上自托管**
-的用户：把独立 `daemon.py` 挂在服务器上 24 小时跑，不依赖 Muse 环境。
-（在 Muse 里部署走上面的 AGENTS.md 方式即可，不需要 Docker——
-Muse 的运行环境里通常也没有 Docker。）登录态和媒体存在 `./data` 卷里：
+的用户：把独立 `daemon.py` 挂在服务器上 24 小时跑，不依赖助理环境。
+（在助理环境里部署走上面的 AGENTS.md 方式即可，不需要 Docker，
+那类环境里通常也没有 Docker。）登录态和媒体存在 `./data` 卷里：
 
 ```bash
 docker compose run --rm bot python3 ilink.py qrcode        # 扫码登录一次
@@ -281,7 +281,7 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   单独审核过的安全加固 ZIP，通过可信渠道核对 SHA-256 后再更新。
 - **微信内斜杠命令：不做**：微信不像 Telegram，输入 / 不会弹出
   命令菜单，斜杠命令发出去只是普通文字、没有发现入口；分身是
-  LLM，自然语言已覆盖同类意图（“状态怎么样”“忘掉上面说的”
+  助理，自然语言已覆盖同类意图（“状态怎么样”“忘掉上面说的”
   直接说就行）；订阅/取消订阅使用精确关键词匹配，不走斜杠。
 
 ## 事故手记：分身有天半夜发了句 --key
@@ -317,12 +317,9 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
 
 - [ElmerAlan-an/human_chat_operit](https://github.com/ElmerAlan-an/human_chat_operit) — 短句口语、自检清单、反重复的思路；未采纳其斜杠命令体系与人格扮演设定
 - [oaa529/zhichi](https://github.com/oaa529/zhichi) — 拟真引擎的分条、打字节奏、情绪连续性思路；未采纳故意错别字、说漏嘴撤回等表演项
-- [huihuihenqiang/WeClone-llm](https://github.com/huihuihenqiang/WeClone-llm) — 逐句回复的思路；未采纳按标点硬切并删标点的做法
-- [Napus-BackendDev/GenieAi-ChatBOT](https://github.com/napus-backenddev/genieai-chatbot/blob/HEAD/CLAUDE.md) — 分隔符分气泡 + 按长度停顿的 dispatcher 思路；停顿档位尚未实现，仅作参考
 - [freestylefly/openclaw-wechat](https://deepwiki.com/freestylefly/openclaw-wechat/4.5-reply-dispatcher) — Reply Dispatcher 的分段与发送时序思路
 - [molang163/chinese-natural-reply](https://github.com/molang163/chinese-natural-reply) — 先给结论、说大白话、去防御性套话
-- [speak-human-tw](https://www.typingmind.com/skills/raymondhou0917-speak-human-tw) — 先保事实、再去 AI 味、最后加人味
-- [Treasure-hub-agent/ai-with-u](https://github.com/Treasure-hub-agent/ai-with-u) — 时间差感知：隔夜隔天自然接续
+- [speak-human-tw](https://www.typingmind.com/skills/raymondhou0917-speak-human-tw) — 先保事实、再去模板腔、最后加人味
 - [kroxchan/xinyi](https://github.com/kroxchan/xinyi) — 情绪状态机（情绪别跳变、负面消退慢、过渡自然）与真实性自检五维；未采纳其学人/解密聊天记录的整套路线
 
 协议本身来自腾讯官方 iLink / openclaw-weixin 生态。微信解密、桌面自动化、

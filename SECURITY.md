@@ -1,43 +1,30 @@
-# Security Policy
+# 安全政策
 
-> Hardened distribution note: this ZIP is a locally modified derivative of
-> upstream 1.3.2. Upstream `main` support statements do not certify this bundle.
-> Review `HARDENING-NOTES.md`; report issues against the exact bundle SHA-256.
+> 说明：本仓库是基于上游 1.3.2 的加固衍生版本，上游 `main`
+> 的支持声明不覆盖这个版本。部署前请先看 `HARDENING-NOTES.md`；
+> 报告问题时请注明所用包的 SHA-256。
 
-## Supported versions
+## 支持的版本
 
-Only the latest `main` branch is supported. There are no versioned
-releases yet; if you deploy this project, track `main`.
+只维护最新的 `main` 分支。部署的话请跟 `main`，更新时手动
+替换代码、保留自己的数据目录，并核对新包的 SHA-256。
 
-## Reporting a vulnerability
+## 报告漏洞
 
-**Do not open a public issue for a security vulnerability.**
+**安全漏洞不要公开提 issue。**
 
-Use GitHub's private vulnerability reporting instead: go to the
-repository's **Security** tab → **Report a vulnerability**. Include
-what the problem is, how to reproduce it, and what an attacker could
-gain. You should get a reply within a few days.
+请走 GitHub 的私密漏洞报告：仓库 **Security** 标签页 →
+**Report a vulnerability**。写清问题是什么、怎么复现、
+攻击者能拿到什么。一般几天内会回复。
 
-## The one rule that matters most here
+## 最重要的一条
 
-The bridge's data directory (`ILINK_DATA_DIR`, default `./data/`)
-contains `session.json` with the bot's **login token — a credential**.
-Anyone holding it can operate the bot session.
+桥的数据目录（`ILINK_DATA_DIR`，默认 `./data/`）里有
+`session.json`，里面是机器人的**登录 token，属于凭证**。
+谁拿到它，谁就能操作这个机器人会话。
 
-- Never commit the data directory, a session file, a QR login image,
-  or unredacted chat logs to git, an issue, or a pull request.
-- When reporting bugs, strip tokens, session contents and user IDs
-  from logs before pasting them anywhere.
-- If you accidentally published a token, treat it as compromised:
-  log the bot in again (fresh QR scan) as soon as possible and remove
-  the leaked copy, including from git history where feasible.
-
----
-
-# 安全政策（中文摘要）
-
-- 发现安全漏洞**不要公开提 issue**，请走仓库 Security 标签页的
-  私密漏洞报告通道。
-- 数据目录里的 `session.json` 是登录凭证：绝不要把数据目录、
-  session 文件、登录二维码、未打码的聊天记录提交到仓库或贴到
-  issue/PR 里。token 一旦泄露，立刻重新扫码登录并清理泄露副本。
+- 绝不要把数据目录、session 文件、登录二维码、未打码的
+  聊天记录提交到 git、issue 或 PR。
+- 报 bug 贴日志前，先抹掉 token、session 内容和用户 ID。
+- token 一旦泄露，按已泄露处理：尽快重新扫码登录，并清理
+  泄露的副本（包括 git 历史里能清的部分）。
