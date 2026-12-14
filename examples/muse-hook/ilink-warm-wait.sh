@@ -23,6 +23,7 @@
 #      ILINK_WARM_IDLE (default 180), ILINK_WARM_TOTAL (default 1800),
 #      ILINK_WARM_POLL (default 5).
 set -uo pipefail
+umask 077
 
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
 WARM=$STATE_DIR/ilink-warm.json
@@ -30,6 +31,8 @@ PENDING=$STATE_DIR/ilink-pending.json
 IDLE=${ILINK_WARM_IDLE:-180}
 TOTAL=${ILINK_WARM_TOTAL:-1800}
 POLL=${ILINK_WARM_POLL:-5}
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
 
 now_s=$(date +%s)
 # Continue `since` from an existing marker so the total cap spans the
@@ -50,7 +53,7 @@ write_marker() {
   jq -n --argjson s "$since" --argjson a "$activity" \
         --argjson h "$(date +%s)" --argjson u "$cap" \
         '{since: $s, activity: $a, heartbeat: $h, until: $u}' \
-        > "$tmp" 2>/dev/null && mv "$tmp" "$WARM" 2>/dev/null || true
+        > "$tmp" 2>/dev/null && chmod 600 "$tmp" 2>/dev/null && mv "$tmp" "$WARM" 2>/dev/null || true
 }
 write_marker
 

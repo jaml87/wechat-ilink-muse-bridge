@@ -153,5 +153,28 @@ class DaemonPollExceptionTest(unittest.TestCase):
         self.assertIn("POLL_EXCEPTION", out.getvalue())
 
 
+
+
+class HardenedReadmeTest(unittest.TestCase):
+    """EN/JA READMEs must not promise in-WeChat update installation:
+    the hardened build disables it (ZH README already says so)."""
+
+    def _read(self, name):
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        with open(os.path.join(root, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_en_readme_no_in_chat_install(self):
+        text = self._read("README.en.md")
+        self.assertNotIn("one-sentence install", text)
+        self.assertNotIn('replying "install update" installs', text)
+        self.assertIn("no in-chat install", text)
+
+    def test_ja_readme_no_in_chat_install(self):
+        text = self._read("README.ja.md")
+        self.assertNotIn("一言でインストール", text)
+        self.assertNotIn("バックグラウンドでインストールされます", text)
+        self.assertIn("チャット内インストール不可", text)
+
 if __name__ == "__main__":
     unittest.main()

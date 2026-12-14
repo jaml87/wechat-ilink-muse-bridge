@@ -7,6 +7,8 @@ Usage:
   ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
   ilink.py bind [seconds]      # one 10-min owner-binding window (first sender wins + welcome)
   ilink.py poll                # fetch new messages since cursor (JSON; two-phase: see commit)
+  ilink.py download-worker <task_id>  # background media download retry (spawned by poll)
+  ilink.py download-done-merge <pending>  # hook helper: merge finished downloads into pending queue
   ilink.py commit              # commit a poll round (commit block via stdin): cursor + seen ids
   ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
   ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
@@ -43,6 +45,7 @@ Usage:
 """
 import base64
 import contextlib
+import hashlib
 from datetime import datetime
 import functools
 import inspect
@@ -51,6 +54,7 @@ import json
 import os
 import random
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -71,12 +75,16 @@ BRIDGE = os.environ.get(
     "ILINK_DATA_DIR",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"),
 )
-os.makedirs(BRIDGE, exist_ok=True)
-os.makedirs(os.path.join(BRIDGE, "media"), exist_ok=True)
+os.makedirs(BRIDGE, mode=0o700, exist_ok=True)
+os.chmod(BRIDGE, 0o700)
+os.makedirs(os.path.join(BRIDGE, "media"), mode=0o700, exist_ok=True)
+os.chmod(os.path.join(BRIDGE, "media"), 0o700)
 SESSION_FILE = os.path.join(BRIDGE, "session.json")
 CONTACTS_FILE = os.path.join(BRIDGE, "contacts.json")  # from_user_id -> {context_token, updated_at}
 SEEN_FILE = os.path.join(BRIDGE, "seen_ids.json")  # delivered inbound message_ids (dedupe)
 SEND_AUDIT_FILE = os.path.join(BRIDGE, "send_audit.jsonl")  # one JSON line per send attempt
+INBOUND_DIAG_FILE = os.path.join(BRIDGE, "inbound_diag.log")  # desensitized inbound structure log (no ids/text/filenames)
+INBOUND_DIAG_CAP_BYTES = 256 * 1024
 SEND_LEDGER_FILE = os.path.join(BRIDGE, "send_ledger.json")  # idempotency key -> intent / successful send
 SEND_LEDGER_LOCK_FILE = os.path.join(BRIDGE, "send_ledger.lock")  # inter-process lock for keyed sends
 SEND_AUDIT_CAP = 1000  # audit lines kept; older lines are trimmed on write
@@ -95,8 +103,149 @@ MEDIA_MAX_BYTES = 100 * 1024 * 1024  # media sends refuse above this size:
 # chunked upload would need a protocol change and is out of scope.
 # Downloads share the same cap (M3): an inbound item larger than this
 # is refused before its ciphertext can exhaust poll's memory.
+# P1 (r3-p1): every network response is read in chunks with a hard cap,
+# so a hostile or broken server cannot exhaust memory with an unbounded
+# body before a size check runs. API/GitHub JSON is metadata, never media,
+# so these caps are generous for legitimate payloads.
+API_MAX_BYTES = 10 * 1024 * 1024
+GITHUB_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _read_capped(stream, max_bytes, expected=None):
+    """Read at most max_bytes+1 bytes from stream, in 64KiB chunks.
+
+    Returns (data, complete). complete is False when the connection
+    dropped mid-body (data holds the partial bytes, for the media
+    resume path) or when the body exceeded max_bytes (data is then
+    exactly max_bytes+1 bytes, so callers' existing >cap checks fire
+    without the rest of the body ever entering memory). Chunked
+    read(n) does not raise IncompleteRead on a dropped connection the
+    way read() does, so when the caller knows the declared length it
+    passes expected= and a short body counts as incomplete."""
+    from http.client import IncompleteRead
+    chunks = []
+    total = 0
+    while total <= max_bytes:
+        try:
+            chunk = stream.read(min(65536, max_bytes + 1 - total))
+        except IncompleteRead as e:
+            partial = e.partial or b""
+            chunks.append(partial[: max_bytes + 1 - total])
+            return b"".join(chunks), False
+        if not chunk:
+            return b"".join(chunks), expected is None or total >= expected
+        chunks.append(chunk)
+        total += len(chunk)
+    return b"".join(chunks), False
+
+
+_SAFE_FILE_EXTS = frozenset({
+    "txt", "md", "csv", "json", "log", "pdf", "doc", "docx", "xls",
+    "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf", "jpg", "jpeg",
+    "png", "gif", "webp", "bmp", "mp3", "wav", "m4a", "ogg", "mp4",
+    "mov", "webm", "zip", "tar", "gz", "7z", "rar",
+})
+def _diag_write(record):
+    """Append one desensitized diagnostic record (JSON line, 0600, capped).
+
+    Diagnostics must never break polling: every failure is swallowed.
+    Records contain structure only -- never sender/message ids, message
+    text, file names, URLs, or tokens."""
+    try:
+        line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+        try:
+            if os.path.getsize(INBOUND_DIAG_FILE) > INBOUND_DIAG_CAP_BYTES:
+                with open(INBOUND_DIAG_FILE) as f:
+                    tail = f.readlines()[-500:]
+                with open(INBOUND_DIAG_FILE, "w") as f:
+                    f.writelines(tail)
+        except OSError:
+            pass
+        fd = os.open(INBOUND_DIAG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.chmod(INBOUND_DIAG_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _diag_media(item_type, reason, **extra):
+    """Desensitized media-download outcome: reason category and sizes
+    only -- never the URL, query string, aes key, or file name."""
+    rec = {"ts": int(time.time()), "event": "media_error",
+           "item_type": item_type, "reason": reason}
+    rec.update(extra)
+    _diag_write(rec)
+
+
+def _diag_inbound(m):
+    """Log the shape of one inbound message: types and key names only."""
+    items = []
+    for item in m.get("item_list") or []:
+        if not isinstance(item, dict):
+            items.append({"item_not_dict": type(item).__name__})
+            continue
+        t = item.get("type") or 0
+        info = {"type": t, "keys": sorted(str(k) for k in item.keys())}
+        sub = item.get(ITEM_KEY.get(t, "")) or {}
+        if isinstance(sub, dict) and sub:
+            info["sub_keys"] = sorted(str(k) for k in sub.keys())
+            media = sub.get("media") or {}
+            if isinstance(media, dict) and media:
+                info["media_keys"] = sorted(str(k) for k in media.keys())
+                info["has_aes_key"] = bool(media.get("aes_key") or sub.get("aeskey"))
+                info["has_download_url"] = bool(
+                    media.get("full_url") or media.get("encrypt_query_param"))
+            if t == 4:
+                fname = sub.get("file_name") or ""
+                cand = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+                info["file_ext"] = cand if cand.isalnum() and len(cand) <= 8 else "other"
+                info["file_len_present"] = "len" in sub
+        items.append(info)
+    _diag_write({"ts": int(time.time()), "event": "inbound",
+                 "message_type": m.get("message_type"),
+                 "msg_keys": sorted(str(k) for k in m.keys()),
+                 "item_count": len(items), "items": items})
+
+
 MEDIA_DIR = os.path.join(BRIDGE, "media")
 CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
+
+# Only Tencent WeChat HTTPS hosts are accepted for protocol-provided URLs.
+# This prevents a compromised/malformed message or API response from turning
+# the bridge into an arbitrary HTTP client (SSRF) or leaking request data via
+# redirects. Extend this allowlist only after verifying an official host.
+WECHAT_ALLOWED_HOST_SUFFIXES = (".weixin.qq.com",)
+WECHAT_ALLOWED_EXACT_HOSTS = {"weixin.qq.com"}
+
+def _validate_wechat_url(url):
+    from urllib.parse import urlsplit
+    try:
+        parsed = urlsplit(str(url))
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except (TypeError, ValueError):
+        raise ValueError("invalid WeChat URL")
+    if (parsed.scheme.lower() != "https" or not host
+            or parsed.username is not None or parsed.password is not None
+            or port not in (None, 443) or parsed.fragment
+            or not (host in WECHAT_ALLOWED_EXACT_HOSTS
+                    or any(host.endswith(s) for s in WECHAT_ALLOWED_HOST_SUFFIXES))):
+        raise ValueError("refusing non-allowlisted WeChat URL")
+    return str(url)
+
+class _WeChatRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_wechat_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def _wechat_urlopen(request, timeout):
+    url = request.full_url if isinstance(request, urllib.request.Request) else request
+    _validate_wechat_url(url)
+    opener = urllib.request.build_opener(_WeChatRedirectHandler())
+    return opener.open(request, timeout=timeout)
 
 # MessageItemType: TEXT=1, IMAGE=2, VOICE=3, FILE=4, VIDEO=5
 ITEM_TYPE_NAMES = {1: "text", 2: "image", 3: "voice", 4: "file", 5: "video"}
@@ -125,15 +274,20 @@ def _parse_aes_key(aes_key_b64: str) -> bytes:
     raise ValueError(f"bad aes_key length: {len(raw)}")
 
 
-def _http_get_range(url, start=0, timeout=60):
+MEDIA_PARALLEL_MIN_BYTES = 1024 * 1024
+MEDIA_CHUNK_BYTES = 512 * 1024
+MEDIA_PARALLEL_WORKERS = 4
+
+
+def _http_get_range(url, start=0, timeout=60, end=None):
     """GET url, optionally resuming from byte offset `start`.
     Returns (status, data, total_len_or_None, complete_bool). IncompleteRead 被内部消化为 complete=False。"""
     from http.client import IncompleteRead
     req_headers = {"User-Agent": "Mozilla/5.0"}
-    if start:
-        req_headers["Range"] = f"bytes={start}-"
-    req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    if start or end is not None:
+        req_headers["Range"] = f"bytes={start}-{'' if end is None else end}"
+    req = urllib.request.Request(_validate_wechat_url(url), headers=req_headers)
+    with _wechat_urlopen(req, timeout=timeout) as r:
         status = r.status
         total = None
         cr = r.headers.get("Content-Range")  # e.g. "bytes 100-99183/99184"
@@ -150,13 +304,73 @@ def _http_get_range(url, start=0, timeout=60):
                     total = int(cl) + (start if status == 206 else 0)
                 except ValueError:
                     pass
-        try:
-            data = r.read()
-            complete = True
-        except IncompleteRead as e:
-            data = e.partial or b""
-            complete = False
+        if total is not None and total > MEDIA_MAX_BYTES:
+            # Declared size already over the cap: refuse without reading
+            # the body at all. The caller checks total and aborts.
+            return status, b"", total, False
+        # Stream with a cap: at most the remaining allowance enters
+        # memory, even if the server lies about (or omits) its length.
+        expected = None
+        if status == 206 and end is not None:
+            expected = end - start + 1
+        elif total is not None:
+            expected = total - start if status == 206 else total
+        data, complete = _read_capped(r, MEDIA_MAX_BYTES - start,
+                                      expected=expected)
         return status, data, total, complete
+
+
+def _download_ciphertext_parallel(url, total, item_type):
+    """Fetch ciphertext in parallel byte ranges.
+
+    Large single-stream CDN downloads were observed truncating near
+    completion (short read at ~96%) and sequential resume retries did
+    not recover within the attempt budget. Small ranges are far less
+    likely to be truncated and each retries independently. Returns
+    bytes of length total, or None if any range ultimately fails."""
+    from concurrent.futures import ThreadPoolExecutor
+    ranges = [(st, min(st + MEDIA_CHUNK_BYTES, total) - 1)
+              for st in range(0, total, MEDIA_CHUNK_BYTES)]
+
+    def fetch(rng):
+        st, en = rng
+        want = en - st + 1
+        buf = b""
+        for attempt in range(6):
+            try:
+                status, chunk, _t, complete = _http_get_range(
+                    url, start=st + len(buf), timeout=60, end=en)
+            except Exception as e:
+                _diag_media(item_type, "chunk attempt failed",
+                            start=st, attempt=attempt,
+                            err_type=type(e).__name__)
+                time.sleep(min(2 * (attempt + 1), 8))
+                continue
+            if status == 206 and chunk:
+                buf += chunk[:want - len(buf)]
+                if len(buf) >= want:
+                    return st, buf
+            else:
+                _diag_media(item_type, "chunk attempt failed",
+                            start=st, attempt=attempt, status=status,
+                            got=len(buf) + len(chunk), want=want)
+            time.sleep(min(2 * (attempt + 1), 8))
+        return st, None
+
+    parts = {}
+    with ThreadPoolExecutor(max_workers=MEDIA_PARALLEL_WORKERS) as ex:
+        for st, buf in ex.map(fetch, ranges):
+            if buf is None:
+                _diag_media(item_type, "parallel incomplete",
+                            failed_start=st, total=total)
+                return None
+            parts[st] = buf
+    data = b"".join(parts[st] for st, _en in ranges)
+    if len(data) != total:
+        _diag_media(item_type, "parallel incomplete",
+                    got=len(data), total=total)
+        return None
+    return data
 
 
 def download_media_item(item: dict, item_type: int):
@@ -176,6 +390,7 @@ def download_media_item(item: dict, item_type: int):
             aes_key_b64 = base64.b64encode(bytes.fromhex(aes_hex)).decode("ascii")
     if not aes_key_b64:
         print(f"MEDIA_ERROR:no aes_key", file=sys.stderr, flush=True)
+        _diag_media(item_type, "no aes_key")
         return None
     aes_key = _parse_aes_key(aes_key_b64)
     full_url = media.get("full_url")
@@ -187,11 +402,43 @@ def download_media_item(item: dict, item_type: int):
         url = f"{CDN_BASE_URL}/download?encrypted_query_param={quote(eqp, safe='')}"
     else:
         print(f"MEDIA_ERROR:no download url", file=sys.stderr, flush=True)
+        _diag_media(item_type, "no download url")
         return None
+    try:
+        from urllib.parse import urlparse as _urlparse
+        _diag_media(item_type, "download_start",
+                    url_host=_urlparse(url).hostname or "none",
+                    url_source="full_url" if full_url else "eqp")
+    except Exception:
+        pass
     ciphertext = b""
     total = None
     last_err = "no attempt"
-    for attempt in range(4):
+    # Large media: probe total with a 1-byte range; if the CDN honours
+    # ranges, fetch in parallel chunks (see _download_ciphertext_parallel).
+    # Only probe when the declared size says the item is large, so small
+    # media keep the exact single-request behaviour.
+    _declared = 0
+    for _k in ("len", "size", "hd_size"):
+        try:
+            _declared = max(_declared, int(sub.get(_k) or 0))
+        except (TypeError, ValueError):
+            pass
+    _st, _total = None, None
+    if _declared >= MEDIA_PARALLEL_MIN_BYTES:
+        try:
+            _st, _d, _total, _c = _http_get_range(url, start=0, timeout=30, end=0)
+        except Exception:
+            _st, _total = None, None
+    if _st == 206 and _total and _total > MEDIA_MAX_BYTES:
+        _diag_media(item_type, "too large declared", total=_total)
+        return None
+    if _st == 206 and _total and _total >= MEDIA_PARALLEL_MIN_BYTES:
+        data = _download_ciphertext_parallel(url, _total, item_type)
+        if data is not None:
+            ciphertext, total = data, _total
+        # else fall through to the sequential resume loop as a fallback
+    for attempt in range(8 if not ciphertext else 0):
         try:
             status, chunk, total, complete = _http_get_range(url, start=len(ciphertext), timeout=60)
         except Exception as e:
@@ -204,6 +451,7 @@ def download_media_item(item: dict, item_type: int):
             # any more bytes accumulate.
             print(f"MEDIA_ERROR:too large {total}>{MEDIA_MAX_BYTES}",
                   file=sys.stderr, flush=True)
+            _diag_media(item_type, "too large declared", total=total)
             return None
         if status == 206 and len(ciphertext):
             ciphertext += chunk
@@ -215,6 +463,7 @@ def download_media_item(item: dict, item_type: int):
             # cannot grow the buffer past the cap.
             print(f"MEDIA_ERROR:too large {len(ciphertext)}>{MEDIA_MAX_BYTES}",
                   file=sys.stderr, flush=True)
+            _diag_media(item_type, "too large body", got=len(ciphertext))
             return None
         last_err = "ok" if complete else f"short read {len(ciphertext)}/{total}"
         if total is not None and len(ciphertext) >= total:
@@ -224,22 +473,481 @@ def download_media_item(item: dict, item_type: int):
         time.sleep(2 * (attempt + 1))
     if total is not None and len(ciphertext) < total:
         print(f"MEDIA_ERROR:incomplete after retries {len(ciphertext)}/{total} last={last_err}", file=sys.stderr, flush=True)
+        _diag_media(item_type, "incomplete", got=len(ciphertext),
+                    total=total, last_err=str(last_err)[:120])
         return None
     if not ciphertext:
         print(f"MEDIA_ERROR:empty download last={last_err}", file=sys.stderr, flush=True)
+        _diag_media(item_type, "empty", last_err=str(last_err)[:120])
         return None
-    plaintext = _aes_ecb_decrypt(ciphertext, aes_key)
+    try:
+        plaintext = _aes_ecb_decrypt(ciphertext, aes_key)
+    except Exception as e:
+        _diag_media(item_type, "decrypt failed",
+                    err_type=type(e).__name__, got=len(ciphertext))
+        raise
     ext = {2: "jpg", 3: "silk", 4: "bin", 5: "mp4"}.get(item_type, "bin")
     if item_type == 4:
+        # P1 (r3-p1): the sender-chosen extension is untrusted. Keep only
+        # a whitelist of document/media types; executables, scripts and
+        # anything with path separators or odd characters land as .bin.
+        # The original file_name is still reported to the worker, so no
+        # information is lost.
         fname = sub.get("file_name") or ""
-        if "." in fname:
-            ext = fname.rsplit(".", 1)[-1][:8]
+        cand = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+        if cand in _SAFE_FILE_EXTS:
+            ext = cand
     os.makedirs(MEDIA_DIR, exist_ok=True)
     path = os.path.join(MEDIA_DIR, f"{int(time.time())}_{random.randint(0, 0xFFFFFF):06x}.{ext}")
     with open(path, "wb") as f:
         f.write(plaintext)
     os.chmod(path, 0o600)
+    _diag_media(item_type, "download_ok", bytes=len(plaintext), ext=ext)
     return path
+
+
+# --- Background download retry (r3-p6) -------------------------------------
+# One "attempt" = one full download_media_item() call, including its
+# internal parallel-chunk retries (6 per range) and sequential resume
+# loop (8). Poll performs exactly one attempt (the pre-r3-p6 behaviour,
+# so poll latency does not grow); on failure the item is persisted as a
+# download task and a detached worker keeps retrying in the background
+# up to DOWNLOAD_RETRY_MAX attempts per round, so a long retry storm can
+# never block getupdates -- including the owner's own "停止重试".
+# After the 3rd failed attempt the worker proactively notifies the
+# owner once; after 99 failures it asks whether to run another 99
+# (later rounds do not repeat the 3rd-attempt notice). Task files hold
+# the raw item (aes_key / CDN URL): data dir only, 0600, never logged.
+DOWNLOAD_RETRY_MAX = 99
+DOWNLOAD_NOTIFY_AFTER = 3
+DOWNLOAD_TASK_STALE_SECS = 240  # active task with no heartbeat: respawn
+
+_DL_STOP_PHRASES = {"停止重试", "取消重试", "停止下载", "别重试了", "不要重试了"}
+_DL_CONTINUE_PHRASES = {"继续重试", "再重试", "继续下载", "再试试", "继续"}
+_DL_DECLINE_PHRASES = {"不用了", "不要了", "算了", "放弃", "不用重试了"}
+
+
+def _dl_tasks_dir():
+    return os.path.join(BRIDGE, "download_tasks")
+
+
+def _dl_done_file():
+    return os.path.join(BRIDGE, "download_done.json")
+
+
+def _dl_task_path(task_id):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(task_id or "")):
+        return None
+    return os.path.join(_dl_tasks_dir(), f"{task_id}.json")
+
+
+@contextlib.contextmanager
+def _dl_lock(task_id):
+    os.makedirs(_dl_tasks_dir(), mode=0o700, exist_ok=True)
+    os.chmod(_dl_tasks_dir(), 0o700)
+    fd = os.open(os.path.join(_dl_tasks_dir(), f"{task_id}.lock"),
+                 os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _dl_load(task_id):
+    path = _dl_task_path(task_id)
+    if not path:
+        return None
+    try:
+        with open(path) as f:
+            task = json.load(f)
+        return task if isinstance(task, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _dl_save(task):
+    path = _dl_task_path(task["task_id"])
+    os.makedirs(_dl_tasks_dir(), mode=0o700, exist_ok=True)
+    os.chmod(_dl_tasks_dir(), 0o700)
+    task["updated_at"] = int(time.time())
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps(task, ensure_ascii=False).encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def _dl_list_tasks():
+    tasks = []
+    try:
+        names = os.listdir(_dl_tasks_dir())
+    except OSError:
+        return tasks
+    for name in names:
+        if name.endswith(".json"):
+            task = _dl_load(name[:-5])
+            if task:
+                tasks.append(task)
+    return tasks
+
+
+def _dl_display_name(task):
+    name = str(task.get("file_name") or "").replace("\n", " ").strip()
+    if name:
+        return name[:60]
+    return {2: "图片", 4: "文件", 5: "视频"}.get(task.get("item_type"), "文件")
+
+
+def _dl_item_retryable(item, item_type):
+    """False for permanently-undownloadable items (no key / no URL):
+    retrying those 99 times would only spam the owner."""
+    sub = item.get(ITEM_KEY.get(item_type, "")) or {}
+    media = sub.get("media") or {}
+    has_key = bool(media.get("aes_key") or sub.get("aeskey"))
+    has_url = bool(media.get("full_url") or media.get("encrypt_query_param"))
+    return has_key and has_url
+
+
+def _spawn_download_worker(task_id):
+    """Detached background worker; never blocks the caller."""
+    env = dict(os.environ)
+    env["ILINK_DATA_DIR"] = BRIDGE
+    env.pop("ILINK_ENABLE_REMOTE_UPDATES", None)
+    subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "download-worker", task_id],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+
+
+def _dl_start_or_reuse(item, item_type, owner_id, message_id, context_token):
+    """Persist a retry task after poll's first failed attempt and spawn
+    the background worker. Deterministic task_id per message, so a
+    re-polled batch (crash before commit) reuses the task instead of
+    duplicating downloads/notifications. Returns the task dict."""
+    sub = item.get(ITEM_KEY.get(item_type, "")) or {}
+    file_name = sub.get("file_name", "") if item_type == 4 else ""
+    if message_id is not None:
+        seed = f"{message_id}:{item_type}:{file_name}"
+        task_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
+    else:
+        task_id = f"dl{int(time.time())}{random.randint(0, 0xFFFFFF):06x}"
+    with _dl_lock(task_id):
+        task = _dl_load(task_id)
+        if task and task.get("status") in ("active", "awaiting_decision", "done"):
+            return task
+        task = {
+            "task_id": task_id, "item": item, "item_type": item_type,
+            "file_name": file_name, "owner_id": owner_id,
+            "message_id": message_id, "context_token": context_token,
+            "status": "active", "round": 1, "round_attempts": 1,
+            "attempts_total": 1, "notified_third": False,
+            "stop_requested": False, "media_path": None,
+            "created_at": int(time.time()),
+        }
+        _dl_save(task)
+    try:
+        _spawn_download_worker(task_id)
+    except Exception as e:
+        _diag_media(item_type, "retry spawn failed",
+                    err_type=type(e).__name__)
+    return task
+
+
+def _dl_notify(task, text, key):
+    """Proactive owner notice via the normal send path (recipient
+    validation + idempotency key). Stdout captured: callers may be
+    inside poll's JSON channel. Best-effort, never raises."""
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_proactive(task["owner_id"], text, key=key)
+    except Exception:
+        pass
+
+
+def _download_backoff(failed_round_attempts):
+    """Seconds to wait after the Nth failed attempt of a round.
+    5/10/20/30/45 then 60s flat: backoff alone sums to ~95 minutes
+    over a 99-attempt round, plus attempt durations."""
+    return {1: 5, 2: 10, 3: 20, 4: 30, 5: 45}.get(failed_round_attempts, 60)
+
+
+def _dl_sleep(task_id, seconds, sleep_fn):
+    """Interruptible backoff: checks the stop flag every second.
+    Returns True when a stop was requested."""
+    remaining = seconds
+    while remaining > 0:
+        step = min(1, remaining)
+        sleep_fn(step)
+        remaining -= step
+        task = _dl_load(task_id)
+        if not task or task.get("stop_requested") \
+                or task.get("status") == "cancelled":
+            return True
+    return False
+
+
+def _dl_append_done(task, media_path):
+    """Queue a synthetic entry for the hook to merge into pending, so
+    the Muse worker wakes and processes the late-arriving file."""
+    entry = {
+        "from_user_id": task.get("owner_id"),
+        "context_token": task.get("context_token"),
+        "kind": ITEM_TYPE_NAMES.get(task.get("item_type"), "file"),
+        "message_id": f"download-done-{task['task_id']}",
+        "file_name": task.get("file_name", ""),
+        "media_path": media_path,
+        "media_task_id": task["task_id"],
+        "text": (f"[之前下载失败的{_dl_display_name(task)}已在后台重试成功"
+                 f"（共尝试 {task.get('attempts_total')} 次），"
+                 f"请查看并处理这个文件，并告诉用户已收到]"),
+    }
+    with _dl_lock("done-queue"):
+        entries = []
+        try:
+            with open(_dl_done_file()) as f:
+                loaded = json.load(f)
+            if isinstance(loaded, list):
+                entries = loaded
+        except (OSError, ValueError):
+            entries = []
+        if not any(e.get("message_id") == entry["message_id"]
+                   for e in entries if isinstance(e, dict)):
+            entries.append(entry)
+        tmp = f"{_dl_done_file()}.tmp.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(entries, ensure_ascii=False).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, _dl_done_file())
+        os.chmod(_dl_done_file(), 0o600)
+
+
+def cmd_download_worker(task_id, sleep_fn=None, attempt_fn=None):
+    """Background retry loop for one task (detached process).
+
+    State machine: active --(99 fails)--> awaiting_decision
+    --(owner 继续重试)--> active (round+1, no 3rd-attempt notice)
+    --(owner 停止/不用了)--> cancelled; active --(success)--> done.
+    Stop is honoured between attempts and during backoff (1s slices);
+    an attempt already in flight runs to its own end (its internal
+    chunk/sequential retries are not interrupted byte-wise)."""
+    sleep_fn = sleep_fn or time.sleep
+    attempt_fn = attempt_fn or download_media_item
+    task = _dl_load(task_id)
+    if not task or task.get("status") != "active":
+        return 0
+    while True:
+        with _dl_lock(task_id):
+            task = _dl_load(task_id)
+            if not task or task.get("status") != "active":
+                return 0
+            if task.get("stop_requested"):
+                task["status"] = "cancelled"
+                _dl_save(task)
+                _diag_media(task["item_type"], "retry cancelled",
+                            attempts=task.get("attempts_total"))
+                return 0
+            _dl_save(task)  # heartbeat for stale-worker respawn
+        try:
+            path = attempt_fn(task["item"], task["item_type"])
+        except Exception as e:
+            path = None
+            _diag_media(task["item_type"], "retry attempt exception",
+                        err_type=type(e).__name__)
+        notify = None
+        with _dl_lock(task_id):
+            task = _dl_load(task_id) or task
+            task["round_attempts"] = int(task.get("round_attempts") or 0) + 1
+            task["attempts_total"] = int(task.get("attempts_total") or 0) + 1
+            if path:
+                task["status"] = "done"
+                task["media_path"] = path
+                _dl_save(task)
+                _dl_append_done(task, path)
+                _diag_media(task["item_type"], "retry download_ok",
+                            attempts=task["attempts_total"])
+                return 0
+            if task.get("stop_requested"):
+                task["status"] = "cancelled"
+                _dl_save(task)
+                _diag_media(task["item_type"], "retry cancelled",
+                            attempts=task["attempts_total"])
+                return 0
+            if task["round_attempts"] >= DOWNLOAD_RETRY_MAX:
+                task["status"] = "awaiting_decision"
+                _dl_save(task)
+                notify = ("exhausted", task)
+            elif task["round_attempts"] == DOWNLOAD_NOTIFY_AFTER \
+                    and not task.get("notified_third"):
+                task["notified_third"] = True
+                _dl_save(task)
+                notify = ("third", task)
+            else:
+                _dl_save(task)
+            failed = task["round_attempts"]
+        if notify:
+            kind, t = notify
+            name = _dl_display_name(t)
+            if kind == "third":
+                _dl_notify(t, f"文件「{name}」下载失败了，正在自动重试"
+                              f"（最多 {DOWNLOAD_RETRY_MAX} 次）。"
+                              f"不想等的话回复「停止重试」即可，"
+                              f"下载成功后我会告诉你。",
+                           key=f"dlretry-{task_id}-third")
+            else:
+                _dl_notify(t, f"文件「{name}」已经重试 {DOWNLOAD_RETRY_MAX} 次"
+                              f"还是没下载下来。要我再继续重试 "
+                              f"{DOWNLOAD_RETRY_MAX} 次吗？回复「继续重试」"
+                              f"我就接着试，回复「不用了」就放弃。",
+                           key=f"dlretry-{task_id}-exhausted-r{t.get('round')}")
+                return 0
+        if _dl_sleep(task_id, _download_backoff(failed), sleep_fn):
+            with _dl_lock(task_id):
+                task = _dl_load(task_id)
+                if task and task.get("status") == "active":
+                    task["status"] = "cancelled"
+                    _dl_save(task)
+                    _diag_media(task["item_type"], "retry cancelled",
+                                attempts=task.get("attempts_total"))
+            return 0
+
+
+def _dl_handle_owner_command(text, owner_id):
+    """Code-layer recognition of retry commands in owner text messages.
+    Only exact short phrases, and only while a matching task exists, so
+    ordinary chat is never hijacked. Returns {"action", "task_ids"}
+    or None. The entry is still queued; the worker confirms in chat."""
+    phrase = re.sub(r"[\s。！!，,、~～]+$", "", str(text or "").strip())
+    if phrase not in _DL_STOP_PHRASES | _DL_CONTINUE_PHRASES | _DL_DECLINE_PHRASES:
+        return None
+    tasks = [t for t in _dl_list_tasks() if t.get("owner_id") == owner_id]
+    active = [t for t in tasks if t.get("status") == "active"]
+    awaiting = [t for t in tasks if t.get("status") == "awaiting_decision"]
+    if phrase in _DL_CONTINUE_PHRASES and awaiting:
+        ids = []
+        for t in awaiting:
+            with _dl_lock(t["task_id"]):
+                cur = _dl_load(t["task_id"])
+                if not cur or cur.get("status") != "awaiting_decision":
+                    continue
+                cur["status"] = "active"
+                cur["round"] = int(cur.get("round") or 1) + 1
+                cur["round_attempts"] = 0
+                cur["stop_requested"] = False
+                # notified_third stays True: later rounds send no
+                # 3rd-attempt notice, per the owner's instruction.
+                _dl_save(cur)
+                ids.append(cur["task_id"])
+        for tid in ids:
+            try:
+                _spawn_download_worker(tid)
+            except Exception:
+                pass
+        return {"action": "continue", "task_ids": ids} if ids else None
+    if phrase in _DL_STOP_PHRASES and active:
+        ids = []
+        for t in active:
+            with _dl_lock(t["task_id"]):
+                cur = _dl_load(t["task_id"])
+                if cur and cur.get("status") == "active":
+                    cur["stop_requested"] = True
+                    _dl_save(cur)
+                    ids.append(cur["task_id"])
+        return {"action": "stop", "task_ids": ids} if ids else None
+    if (phrase in _DL_STOP_PHRASES or phrase in _DL_DECLINE_PHRASES) and awaiting:
+        ids = []
+        for t in awaiting:
+            with _dl_lock(t["task_id"]):
+                cur = _dl_load(t["task_id"])
+                if cur and cur.get("status") == "awaiting_decision":
+                    cur["status"] = "cancelled"
+                    cur["stop_requested"] = True
+                    _dl_save(cur)
+                    ids.append(cur["task_id"])
+                    _diag_media(cur["item_type"], "retry declined",
+                                attempts=cur.get("attempts_total"))
+        return {"action": "decline", "task_ids": ids} if ids else None
+    return None
+
+
+def _dl_respawn_stale():
+    """Respawn workers for active tasks whose heartbeat went stale
+    (worker crash / machine restart). Called from poll; best-effort."""
+    now = int(time.time())
+    for t in _dl_list_tasks():
+        if t.get("status") != "active":
+            continue
+        if now - int(t.get("updated_at") or 0) < DOWNLOAD_TASK_STALE_SECS:
+            continue
+        with _dl_lock(t["task_id"]):
+            cur = _dl_load(t["task_id"])
+            if not cur or cur.get("status") != "active":
+                continue
+            if now - int(cur.get("updated_at") or 0) < DOWNLOAD_TASK_STALE_SECS:
+                continue
+            _dl_save(cur)  # claim: prevents respawn storms
+        try:
+            _spawn_download_worker(t["task_id"])
+        except Exception:
+            pass
+
+
+def cmd_download_done_merge(pending_path):
+    """Hook helper: merge completed-download entries into the pending
+    queue file (creating it if needed) and clear the done queue.
+    Prints how many entries were merged. A corrupt pending file is
+    left untouched and the done queue kept for the next round."""
+    with _dl_lock("done-queue"):
+        try:
+            with open(_dl_done_file()) as f:
+                entries = json.load(f)
+            if not isinstance(entries, list):
+                entries = []
+        except (OSError, ValueError):
+            entries = []
+        if not entries:
+            print(0)
+            return 0
+        pending = {"msgs": []}
+        if os.path.exists(pending_path) and os.path.getsize(pending_path) > 0:
+            try:
+                with open(pending_path) as f:
+                    pending = json.load(f)
+                if not isinstance(pending, dict) \
+                        or not isinstance(pending.get("msgs"), list):
+                    raise ValueError("bad pending shape")
+            except (OSError, ValueError):
+                print(0)
+                return 0
+        have = {str(m.get("message_id")) for m in pending["msgs"]
+                if isinstance(m, dict)}
+        merged = 0
+        for e in entries:
+            if isinstance(e, dict) and str(e.get("message_id")) not in have:
+                pending["msgs"].append(e)
+                merged += 1
+        tmp = f"{pending_path}.tmp.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(pending, ensure_ascii=False).encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(tmp, pending_path)
+        os.chmod(pending_path, 0o600)
+        try:
+            os.remove(_dl_done_file())
+        except OSError:
+            pass
+        print(merged)
+        return 0
 
 
 MEDIA_PRUNE_MAX_AGE_DAYS = 30  # align with QUOTE_CACHE_TTL: a quoted
@@ -343,6 +1051,7 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
 # outdated forever, since the check compares this constant with the
 # latest release tag.
 VERSION = "1.3.2"
+HARDENED_BUNDLE_REVISION = "3-p6"
 # iLink protocol channel version, following upstream
 # @tencent-weixin/openclaw-weixin 2.4.10 (2026-10-11). Upstream sends
 # its own package version here; this bridge used to hardcode "1.0.2"
@@ -408,7 +1117,7 @@ def _update_notify_text(tag, rel):
         "https://github.com/gfydfhcf/wechat-ilink-muse-bridge"
         f"/releases/tag/{tag}")
     lines.append(f"详情：{url}")
-    lines.append("回「安装更新」我就在后台装好告诉你，回「暂时别了」就先不装。")
+    lines.append("本加固版已禁用微信内远程安装更新：请勿回复「安装更新」。如需升级，请在主聊天里提供审核过的加固包并核对 SHA-256 后手动部署。")
     return "\n".join(lines)
 
 
@@ -501,6 +1210,9 @@ def _clear_subscribe_ask():
 def cmd_subscribe(owner_id):
     """Opt an owner into release reminders. Idempotent, and clears any
     pending subscribe question (the decision has been made)."""
+    if _validate_recipient(owner_id):
+        print("RECIPIENT_NOT_OWNER: refusing subscribe")
+        return 1
     state = _load_version_notify()
     subscribed = state.get("subscribed") or []
     if owner_id not in subscribed:
@@ -689,7 +1401,10 @@ def _github_get_json(url):
         req = urllib.request.Request(
             url, headers={"User-Agent": "wechat-ilink-muse-bridge"})
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.load(resp)
+            data, complete = _read_capped(resp, GITHUB_MAX_BYTES)
+            if not complete:
+                return None
+            return json.loads(data.decode())
     except Exception:
         return None
 
@@ -700,7 +1415,10 @@ def _github_get_text(url):
         req = urllib.request.Request(
             url, headers={"User-Agent": "wechat-ilink-muse-bridge"})
         with urllib.request.urlopen(req, timeout=30) as resp:
-            return resp.read().decode("utf-8")
+            data, complete = _read_capped(resp, GITHUB_MAX_BYTES)
+            if not complete:
+                return None
+            return data.decode("utf-8")
     except Exception:
         return None
 
@@ -808,6 +1526,11 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     refuses older tags (never downgrade) and tags with '/' or '..'.
     script_path defaults to the running script file (tests pass a temp
     path so the repo file is never touched)."""
+    # Remote self-modification is opt-in only. Normal Muse deployments use
+    # the reviewed, locally supplied bundle and must not replace it from chat.
+    if os.environ.get("ILINK_ENABLE_REMOTE_UPDATES") != "1":
+        print("UPDATE_DISABLED: remote updates are disabled; install a reviewed bundle")
+        return 1
     tag = (tag or "").strip()
     if not tag or "/" in tag or ".." in tag:
         print("UPDATE_FAILED:bad_tag")
@@ -849,19 +1572,14 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
         print("UPDATE_FAILED:verify:version_mismatch")
         return 1
     published_hash = _release_ilink_sha256(head)
-    if published_hash:
-        import hashlib
-        actual_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()
-        if actual_hash != published_hash:
-            print("UPDATE_FAILED:verify:hash_mismatch")
-            return 1
-    else:
-        # Optional check by design: releases that do not publish a
-        # hash install as before, but loudly, so a missing hash can
-        # never pass silently.
-        print(f"WARNING: no ilink.py sha256 in release notes for "
-              f"{head}; installing without hash check",
-              file=sys.stderr, flush=True)
+    if not published_hash:
+        print("UPDATE_FAILED:verify:missing_sha256")
+        return 1
+    import hashlib
+    actual_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()
+    if actual_hash != published_hash:
+        print("UPDATE_FAILED:verify:hash_mismatch")
+        return 1
     # Preserve a deployment's local BRIDGE override (see
     # _preserve_bridge): the release file always carries the repo
     # default, and installing it verbatim would move the bridge's
@@ -1573,9 +2291,15 @@ def headers(token=None):
 def api(method, path, body=None, token=None, timeout=40):
     url = f"{BASE_URL}/{path}"
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers(token), method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+    req = urllib.request.Request(_validate_wechat_url(url), data=data,
+                                 headers=headers(token), method=method)
+    # Use the same redirect policy as media requests: never forward a
+    # bearer-authenticated API request to a host outside Tencent's allowlist.
+    with _wechat_urlopen(req, timeout=timeout) as r:
+        data, complete = _read_capped(r, API_MAX_BYTES)
+        if not complete:
+            raise ValueError("API response exceeded size cap or truncated")
+        return json.loads(data.decode())
 
 
 def load_session():
@@ -1617,12 +2341,26 @@ def _print_qrcode(data):
         os.makedirs(BRIDGE, exist_ok=True)
         with open(path, "wb") as f:
             f.write(base64.b64decode(b64))
+        os.chmod(path, 0o600)
         print(f"QR_IMAGE:{path}")
     elif img.startswith("http"):
-        print(f"QR_URL:{img}")
+        try:
+            _validate_wechat_url(img)
+            print(f"QR_URL:{img}")
+        except ValueError:
+            print("QR_IMAGE_URL_REJECTED: non-allowlisted host", file=sys.stderr)
     print(f"QR_CODE:{qrcode}")
     return qrcode
 
+
+def _remove_qrcode_images():
+    """Remove temporary login QR images after authorization succeeds."""
+    for name in os.listdir(BRIDGE):
+        if name.startswith("qrcode.") and name.rsplit(".", 1)[-1].lower() in ("png", "jpg", "jpeg", "gif", "webp"):
+            try:
+                os.remove(os.path.join(BRIDGE, name))
+            except OSError:
+                pass
 
 def cmd_qrcode():
     _print_qrcode(_fetch_qrcode())
@@ -1642,9 +2380,12 @@ def _follow_login_redirect(redirect):
     Absolute URLs go direct; relative paths go through api()."""
     try:
         if redirect.startswith("http"):
-            req = urllib.request.Request(redirect, method="GET")
-            with urllib.request.urlopen(req, timeout=35) as resp:
-                return json.loads(resp.read().decode())
+            req = urllib.request.Request(_validate_wechat_url(redirect), method="GET")
+            with _wechat_urlopen(req, timeout=35) as resp:
+                data, complete = _read_capped(resp, API_MAX_BYTES)
+                if not complete:
+                    return {}
+                return json.loads(data.decode())
         return api("GET", redirect, timeout=35)
     except Exception:
         return {}
@@ -1684,11 +2425,13 @@ def cmd_login(qrcode, wait_secs=300):
         print(f"SCAN_STATUS:{status}", flush=True)
         if status == "confirmed":
             _save_login_session(st)
+            _remove_qrcode_images()
             print("LOGIN_OK")
             return 0
         if status == "binded" or st.get("binded_redirect"):
             if st.get("bot_token"):
                 _save_login_session(st)
+                _remove_qrcode_images()
                 print("LOGIN_OK")
                 return 0
             print("LOGIN_FAILED:binded_no_token")
@@ -1701,6 +2444,7 @@ def cmd_login(qrcode, wait_secs=300):
                     and followed.get("status") == "confirmed"
                     and followed.get("bot_token")):
                 _save_login_session(followed)
+                _remove_qrcode_images()
                 print("LOGIN_OK")
                 return 0
             time.sleep(2)
@@ -1814,6 +2558,10 @@ def cmd_poll():
         _clear_token_stale()
     new_buf = data.get("get_updates_buf") or buf
     fresh, new_ids = filter_seen(data.get("msgs") or [])
+    try:
+        _dl_respawn_stale()
+    except Exception:
+        pass  # retry bookkeeping must never break polling
     owners = load_owner_ids()
     filtered_senders = []
     msgs = []
@@ -1824,6 +2572,7 @@ def cmd_poll():
     pending_svr = {}
     echo_ids = set()  # bot message_ids echoed back this round (delivery confirmations)
     for m in fresh:
+        _diag_inbound(m)
         if m.get("message_type") == 2:
             # The bot's own words echoed back: cache only, never queue.
             # No media download here: a descriptor is enough for a
@@ -1890,6 +2639,14 @@ def cmd_poll():
                 if entry["text"]:
                     cache_parts.append(entry["text"])
                     cache_kinds.append("text")
+                    try:
+                        _dl_cmd = _dl_handle_owner_command(entry["text"], from_id)
+                    except Exception:
+                        _dl_cmd = None
+                    if _dl_cmd:
+                        entry["download_command"] = _dl_cmd["action"]
+                        entry["download_task_ids"] = _dl_cmd["task_ids"]
+                        entry["download_command_handled"] = True
             elif t == 3:  # VOICE: 可能带语音转写文本
                 entry["text"] = (item.get("voice_item") or {}).get("text", "")
                 entry["voice_duration_ms"] = (item.get("voice_item") or {}).get("playtime", 0)
@@ -1903,20 +2660,55 @@ def cmd_poll():
                         cache_media_path = p
                 except Exception as e:
                     entry["media_error"] = str(e)[:100]
+                    _diag_media(t, "exception", err_type=type(e).__name__,
+                                err=str(e)[:120])
             elif t in (2, 4, 5):  # IMAGE / FILE / VIDEO
                 if t == 4:
                     entry["file_name"] = (item.get("file_item") or {}).get("file_name", "")
                 cache_parts.append(_quote_media_descriptor(t, item))
                 cache_kinds.append(ITEM_TYPE_NAMES.get(t, "text"))
+                _dl_failed = False
                 try:
                     p = download_media_item(item, t)
                     if p:
                         entry["media_path"] = p
                         cache_media_path = p
                     else:
-                        entry["media_error"] = "download failed"
+                        _dl_failed = True
                 except Exception as e:
+                    _dl_failed = True
                     entry["media_error"] = str(e)[:100]
+                    _diag_media(t, "exception", err_type=type(e).__name__,
+                                err=str(e)[:120])
+                if _dl_failed:
+                    # r3-p6: one attempt in poll, the rest (to 99) in a
+                    # detached background worker; poll never blocks on
+                    # the retry storm. Permanent failures (no key/URL)
+                    # are not retried.
+                    task = None
+                    if _dl_item_retryable(item, t):
+                        try:
+                            task = _dl_start_or_reuse(
+                                item, t, from_id, m.get("message_id"), ctx)
+                        except Exception:
+                            task = None
+                    if task and task.get("status") == "done" \
+                            and task.get("media_path"):
+                        entry["media_path"] = task["media_path"]
+                        cache_media_path = task["media_path"]
+                        entry.pop("media_error", None)
+                    elif task:
+                        entry["media_pending"] = True
+                        entry["media_task_id"] = task["task_id"]
+                        entry["media_error"] = (
+                            "download failed; background retry in progress")
+                        entry["media_note"] = (
+                            "文件下载失败，桥已在后台自动重试（最多99次，"
+                            "第3次失败会主动微信通知用户，成功后会再发一条"
+                            "带 media_path 的消息）。请简短告诉用户正在重试，"
+                            "不要说无法接收文件。")
+                    else:
+                        entry.setdefault("media_error", "download failed")
             else:
                 # Unknown item type: never drop silently. The worker
                 # must at least see that something arrived; the id
@@ -2423,9 +3215,90 @@ def _validate_send_text(text):
     return None
 
 
+# --- Outbound authorization (P0) -------------------------------------------
+# Inbound messages are owner-allowlisted, but historically the outbound
+# commands trusted whoever could invoke them: a prompt-injected worker
+# with shell access could send text or ANY local file (including
+# session.json) to ANY WeChat user. These guards run before any token
+# use, ledger intent, file read, upload or API call, and fail closed:
+# an empty/missing owner allowlist denies every recipient.
+_SENSITIVE_SEND_BASENAMES = {
+    "session.json", "owner.json", "contacts.json", "chatlog.md",
+    "version_notify.json", "unknown_senders.json", "send_ledger.json",
+    "send_audit.jsonl", "seen_ids.json", "quote_cache.json",
+    "delivery_pending.json", "bind_state.json", "token_stale.json",
+    "subscribe_ask.json", "update_offer.json", "download_done.json",
+    ".env", "credentials", "credentials.json", "id_rsa", "id_ed25519",
+    "id_ecdsa", "id_dsa", ".netrc", ".npmrc", ".pypirc",
+}
+_SENSITIVE_SEND_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
+_SENSITIVE_SEND_DIRS = (
+    "/etc", "/proc", "/sys", "/dev",
+    os.path.join(os.path.expanduser("~"), ".ssh"),
+    os.path.join(os.path.expanduser("~"), ".aws"),
+    os.path.join(os.path.expanduser("~"), ".gnupg"),
+    os.path.join(os.path.expanduser("~"), ".kube"),
+    os.path.join(os.path.expanduser("~"), ".docker"),
+)
+
+
+def _validate_recipient(to_user_id):
+    """None if to_user_id is an allowlisted owner, else an error code."""
+    if not to_user_id or str(to_user_id) not in load_owner_ids():
+        return "RECIPIENT_NOT_OWNER"
+    return None
+
+
+def _validate_send_file_path(path):
+    """None if path may be sent, else an error code. Resolves symlinks
+    first, so a link into a sensitive location is judged by its target.
+    Denies bridge state/credential files by name anywhere, key material
+    by suffix, and system/credential directories. Ordinary files --
+    including media previously downloaded into the data dir --
+    remain sendable to the owner."""
+    try:
+        real = os.path.realpath(path)
+    except Exception:
+        return "SEND_FILE_FORBIDDEN"
+    base = os.path.basename(real).lower()
+    if base in _SENSITIVE_SEND_BASENAMES or base.endswith(
+            _SENSITIVE_SEND_SUFFIXES):
+        return "SEND_FILE_FORBIDDEN"
+    # Bridge state files, wherever the data dir currently points
+    # (tests and deployments may reassign these globals).
+    for state in (SESSION_FILE, CONTACTS_FILE, SEEN_FILE,
+                  SEND_AUDIT_FILE, SEND_LEDGER_FILE,
+                  DELIVERY_PENDING_FILE, QUOTE_CACHE_FILE):
+        try:
+            if real == os.path.realpath(state):
+                return "SEND_FILE_FORBIDDEN"
+        except Exception:
+            pass
+    # Download-retry task files carry aes_key/CDN URL of inbound media.
+    if os.path.basename(os.path.dirname(real)) == "download_tasks":
+        return "SEND_FILE_FORBIDDEN"
+    # Chatlog archives (chatlog-YYYY-MM.md) are as private as chatlog.md.
+    if base.startswith("chatlog") and base.endswith(".md"):
+        return "SEND_FILE_FORBIDDEN"
+    for d in _SENSITIVE_SEND_DIRS:
+        d_real = os.path.realpath(d)
+        if real == d_real or real.startswith(d_real + os.sep):
+            return "SEND_FILE_FORBIDDEN"
+    return None
+
+
+def _refuse_send(direction, to_user_id, error):
+    _audit_send(direction, to_user_id, None, "refused", error=error)
+    print(f"{error}: refusing outbound send")
+    return 1
+
+
 @_keyed_send_locked
 def cmd_proactive(to_user_id, text, key=None):
     """主动推送：先用缓存的 context_token，失败则去掉 token 重试一次。"""
+    _rcpt_err = _validate_recipient(to_user_id)
+    if _rcpt_err:
+        return _refuse_send("proactive", to_user_id, _rcpt_err)
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2533,6 +3406,9 @@ def cmd_send(to_user_id, context_token, text, key=None):
     key 不为空时：账本已有该 key 的成功记录直接返回已发送，不再调用 API；
     否则先落意图（含固定 client_id）再发送，成功后标记已发送——重试复用
     同一 client_id，服务端去重兜底，崩溃窗口也不重复投递。"""
+    _rcpt_err = _validate_recipient(to_user_id)
+    if _rcpt_err:
+        return _refuse_send("send", to_user_id, _rcpt_err)
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2662,6 +3538,9 @@ def cmd_typing(to_user_id, status_word):
     if status is None:
         print("TYPING_BAD_STATUS")
         return 2
+    if _validate_recipient(to_user_id):
+        print("RECIPIENT_NOT_OWNER: refusing outbound send")
+        return 1
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2763,9 +3642,9 @@ def _upload_media(to_user_id, data, media_type, token):
     url = full_url or (
         f"{CDN_BASE_URL}/upload?encrypted_query_param="
         f"{quote(upload_param, safe='')}&filekey={filekey}")
-    req = urllib.request.Request(url, data=ciphertext, method="POST",
+    req = urllib.request.Request(_validate_wechat_url(url), data=ciphertext, method="POST",
                                  headers={"Content-Type": "application/octet-stream"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with _wechat_urlopen(req, timeout=120) as resp:
         download_param = resp.headers.get("x-encrypted-param")
     if not download_param:
         raise RuntimeError("CDN upload: no x-encrypted-param header")
@@ -2806,6 +3685,9 @@ def _media_item(path, up, media_type, playtime_ms=0):
 @_keyed_send_locked
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
     """发送图片/视频/文件（回复模式，需 context_token）。"""
+    _rcpt_err = _validate_recipient(to_user_id) or _validate_send_file_path(path)
+    if _rcpt_err:
+        return _refuse_send("media", to_user_id, _rcpt_err)
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -2898,6 +3780,9 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
 @_keyed_send_locked
 def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     """主动推送图片/视频/文件：用缓存的 context_token，失败则去掉 token 重试一次。"""
+    _rcpt_err = _validate_recipient(to_user_id) or _validate_send_file_path(path)
+    if _rcpt_err:
+        return _refuse_send("media", to_user_id, _rcpt_err)
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -3089,6 +3974,7 @@ def cmd_health(offline=False):
     Exit code 0 = healthy, 1 = warnings, 2 = broken."""
     now = int(time.time())
     lines, warnings, problems = [], [], []
+    lines.append(f"version: hardened {VERSION}-r{HARDENED_BUNDLE_REVISION}")
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -3598,7 +4484,7 @@ def cmd_stats():
         today_start = int(time.mktime(time.strptime(today, "%Y-%m-%d")))
     except Exception:
         today_start = 0
-    out = ["STATS"]
+    out = ["STATS", f"version: hardened {VERSION}-r{HARDENED_BUNDLE_REVISION}"]
     user_n = bot_n = 0
     try:
         with open(os.path.join(BRIDGE, "chatlog.md")) as f:
@@ -3786,6 +4672,14 @@ def main(argv):
         return cmd_poll()
     if cmd == "commit":
         return cmd_commit()
+    if cmd == "download-worker":
+        if not _need(argv, 3, "ilink.py download-worker <task_id>"):
+            return 2
+        return cmd_download_worker(argv[2])
+    if cmd == "download-done-merge":
+        if not _need(argv, 3, "ilink.py download-done-merge <pending_path>"):
+            return 2
+        return cmd_download_done_merge(argv[2])
     if cmd == "health":
         return cmd_health(offline="--offline" in argv)
     if cmd == "smoke-test":

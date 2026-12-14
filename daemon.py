@@ -348,7 +348,10 @@ def handle_burst(msgs, echo=False, llm=False):
         by_user.setdefault(m["from_user_id"], []).append(m)
     for user, items in by_user.items():
         texts = [i.get("text") or f"[{i.get('kind')}]" for i in items]
-        print(f"[{time.strftime('%H:%M:%S')}] {user}: " + " / ".join(texts), flush=True)
+        kinds = ",".join(sorted({str(i.get("kind") or "unknown") for i in items}))
+        # Do not put message bodies or sender identifiers into process logs.
+        print(f"[{time.strftime('%H:%M:%S')}] incoming burst: "
+              f"{len(items)} message(s), kinds={kinds}", flush=True)
         if not (echo or llm):
             continue
         ctx = items[-1]["context_token"]  # always reply with the latest ctx
@@ -430,6 +433,9 @@ def _save_history():
         print(f"[llm] could not persist history: {e}", flush=True)
 
 
+LLM_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
+
 def llm_reply(user, text):
     """Send one user turn to the LLM and return its reply text."""
     history = _load_history()
@@ -450,7 +456,18 @@ def llm_reply(user, text):
     )
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read())
+            # Stream with a hard cap (r3-p1): a broken/hostile endpoint
+            # must not exhaust memory with an unbounded body.
+            chunks, total = [], 0
+            while total <= LLM_MAX_RESPONSE_BYTES:
+                chunk = resp.read(min(65536, LLM_MAX_RESPONSE_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > LLM_MAX_RESPONSE_BYTES:
+                raise ValueError("LLM response exceeded size cap")
+            data = json.loads(b"".join(chunks))
         reply = data["choices"][0]["message"]["content"].strip()
     except Exception as e:  # network error, bad key, unexpected payload...
         print(f"[llm] request failed: {e}", flush=True)

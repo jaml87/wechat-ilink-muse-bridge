@@ -1,5 +1,9 @@
 # Security Policy
 
+> Hardened distribution note: this ZIP is a locally modified derivative of
+> upstream 1.3.2. Upstream `main` support statements do not certify this bundle.
+> Review `HARDENING-NOTES.md`; report issues against the exact bundle SHA-256.
+
 ## Supported versions
 
 Only the latest `main` branch is supported. There are no versioned

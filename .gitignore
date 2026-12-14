@@ -10,3 +10,11 @@ rescan_notified
 __pycache__/
 *.pyc
 .venv/
+
+# 本地状态文件，同样绝不提交
+owner.json
+unknown_senders.json
+chatlog-*.md
+download_tasks/
+download_done.json
+.env

@@ -141,6 +141,11 @@ class MediaDownloadTest(unittest.TestCase):
         patcher = mock.patch.object(ilink.time, "sleep", lambda *_a: None)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # The test uses a local HTTP server; bypass the production host
+        # allowlist only inside this isolated localhost fixture.
+        url_patcher = mock.patch.object(ilink, "_validate_wechat_url", side_effect=lambda url: url)
+        url_patcher.start()
+        self.addCleanup(url_patcher.stop)
 
     def _item(self, url):
         return {"image_item": {"media": {"aes_key": self.aes_key_b64,

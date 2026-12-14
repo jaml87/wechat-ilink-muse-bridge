@@ -48,6 +48,8 @@ def _pin_paths(testcase):
         json.dump({"bot_token": "tok"}, f)
     with open(ilink.CONTACTS_FILE, "w") as f:
         json.dump({"u1": {"context_token": "ctx-1"}}, f)
+    with open(os.path.join(DATA_DIR, "owner.json"), "w") as f:
+        json.dump({"owner_ids": ["u1"]}, f)  # P0: sends are owner-only
     for p in (ilink.SEND_AUDIT_FILE, ilink.SEND_LEDGER_FILE,
               ilink.SEND_LEDGER_LOCK_FILE, ilink.DELIVERY_PENDING_FILE,
               ilink.QUOTE_CACHE_FILE):

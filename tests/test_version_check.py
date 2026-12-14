@@ -37,8 +37,12 @@ class FakeResp:
     def __init__(self, payload):
         self._payload = json.dumps(payload).encode()
 
-    def read(self):
-        return self._payload
+    def read(self, n=-1):
+        if n is None or n < 0:
+            data, self._payload = self._payload, b""
+            return data
+        data, self._payload = self._payload[:n], self._payload[n:]
+        return data
 
     def __enter__(self):
         return self
@@ -147,7 +151,7 @@ class VersionCheckTest(unittest.TestCase):
         self.assertIn("修复了 X 问题", text)
         self.assertIn("https://example.com/releases/v1.3.0", text)
         self.assertIn("安装更新", text)
-        self.assertIn("暂时别了", text)
+        self.assertIn("已禁用微信内远程安装更新", text)
         # Offer marker: tag + owners + fresh timestamp.
         with open(os.path.join(DATA_DIR, "update_offer.json")) as f:
             offer = json.load(f)

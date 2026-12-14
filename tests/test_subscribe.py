@@ -51,6 +51,8 @@ class SubscribeTest(unittest.TestCase):
             path = os.path.join(DATA_DIR, name)
             if os.path.isfile(path):
                 os.remove(path)
+        with open(os.path.join(DATA_DIR, "owner.json"), "w") as f:
+            json.dump({"owner_ids": ["o1", "o2"]}, f)  # P0: owner-only
 
     def test_subscribe_adds_and_is_idempotent(self):
         code, out = run_cmd(ilink.cmd_subscribe, "o1")
@@ -92,12 +94,12 @@ class SubscribeTest(unittest.TestCase):
         self.assertIn("取消订阅", ilink.WELCOME_MESSAGES[3])
 
     def test_cli_dispatch(self):
-        code, out = run_cmd(ilink.main, ["ilink.py", "subscribe", "o9"])
+        code, out = run_cmd(ilink.main, ["ilink.py", "subscribe", "o1"])
         self.assertEqual(code, 0)
-        self.assertIn("SUBSCRIBED:o9", out)
-        code, out = run_cmd(ilink.main, ["ilink.py", "unsubscribe", "o9"])
+        self.assertIn("SUBSCRIBED:o1", out)
+        code, out = run_cmd(ilink.main, ["ilink.py", "unsubscribe", "o1"])
         self.assertEqual(code, 0)
-        self.assertIn("UNSUBSCRIBED:o9", out)
+        self.assertIn("UNSUBSCRIBED:o1", out)
 
 
 if __name__ == "__main__":

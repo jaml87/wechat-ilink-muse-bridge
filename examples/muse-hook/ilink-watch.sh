@@ -25,6 +25,7 @@
 #   - 每轮拿锁成功后 touch ilink-heartbeat；安静轮次不写 poll.log，
 #     唯独心跳能证明 hook 活着，供 ilink.py watchdog 看门
 set -euo pipefail
+umask 077
 source "$HATCH_HOOK_RUNTIME"
 
 # Paths are parameterized for this public example. In production these point
@@ -34,7 +35,8 @@ BRIDGE=${ILINK_DATA_DIR:-$HOME/wechat-ilink-data}
 # ~/hooks/state) — the two MUST agree or health inspects an empty dir.
 # ILINK_HOOK_STATE is the legacy name, still honored as an alias.
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
-mkdir -p "$STATE_DIR"
+mkdir -p "$STATE_DIR" "$BRIDGE"
+chmod 700 "$STATE_DIR" "$BRIDGE" 2>/dev/null || true
 # 单实例锁：用 fd 持有 flock 到脚本结束（不要用 flock 命令包裹子命令，
 # 那样会漏掉段落）。拿不到锁 = 已有实例在跑，安静退出即可，不是错误。
 exec 9>"$STATE_DIR/ilink-watch.lock"
@@ -192,6 +194,16 @@ fi
 # mv 会刷新 ctime，ctime 才是真正的“被认领时间”。
 # 待处理队列里还有批次时不回收：先处理排队中的（它更新），卡住的下一轮再说。
 # 否则 mv 会覆盖掉尚未处理的新批次——覆盖即永久丢失。
+# 后台下载重试完成队列（r3-p6）：把 download_done.json 里的合成条目
+# 并入 pending 再走下面的唤醒逻辑，worker 才能及时处理迟到的文件。
+# 合并在 ilink.py 内原子完成；pending 损坏时不动完成队列、下轮再试。
+if [ "$DRY" != "1" ]; then
+  done_merged=$(ILINK_DATA_DIR="$BRIDGE" python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" download-done-merge "$PENDING" 2>/dev/null || echo 0)
+  case "$done_merged" in ''|*[!0-9]*) done_merged=0 ;; esac
+  if [ "$done_merged" -gt 0 ]; then
+    log "merged $done_merged completed background download(s) into pending"
+  fi
+fi
 pending_msgs=$(queue_count "$PENDING")
 if [ -f "$PROC" ] && [ "${pending_msgs:-0}" -eq 0 ] && [ -n "$(find "$PROC" -cmin +10 2>/dev/null || true)" ]; then
   mv "$PROC" "$PENDING"
@@ -327,7 +339,7 @@ else
     do_commit() {
       if [ "$DRY" != "1" ] && [ -n "$commit_json" ]; then
         local ctmp="$COMMIT_PENDING.tmp.$$"
-        printf '%s' "$commit_json" > "$ctmp" && mv "$ctmp" "$COMMIT_PENDING"
+        printf '%s' "$commit_json" > "$ctmp" && chmod 600 "$ctmp" && mv "$ctmp" "$COMMIT_PENDING"
         if printf '%s' "$commit_json" | python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" commit >/dev/null 2>&1; then
           rm -f "$COMMIT_PENDING"
         else
@@ -344,6 +356,7 @@ else
         # 原子写入 pending（只写 msgs，保持队列文件既有格式）
         tmp="$PENDING.tmp.$$"
         printf '%s' "$out" | jq -c '{msgs}' > "$tmp"
+        chmod 600 "$tmp"
         mv "$tmp" "$PENDING"
         log "received $cnt messages"
         # Light the "typing..." indicator the moment the batch lands (owner

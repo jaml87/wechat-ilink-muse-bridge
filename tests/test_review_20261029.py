@@ -89,6 +89,8 @@ class Review29Test(unittest.TestCase):
                     os.unlink(path)
                 else:
                     shutil.rmtree(path, ignore_errors=True)
+        with open(os.path.join(DATA_DIR, "owner.json"), "w") as f:
+            json.dump({"owner_ids": ["u1", "owner-1"]}, f)  # P0
 
     def _run_main(self, argv):
         out, err = io.StringIO(), io.StringIO()
@@ -381,8 +383,9 @@ class UpdateToReviewTest(Review29Test):
                 return agents_content
             raise AssertionError(f"unexpected text url: {url}")
 
-        with mock.patch.object(ilink, "_github_get_json",
-                               side_effect=fake_json), \
+        with mock.patch.dict(os.environ, {"ILINK_ENABLE_REMOTE_UPDATES": "1"}), \
+                mock.patch.object(ilink, "_github_get_json",
+                                  side_effect=fake_json), \
                 mock.patch.object(ilink, "_github_get_text",
                                   side_effect=fake_text):
             buf = io.StringIO()
@@ -407,8 +410,9 @@ class UpdateToReviewTest(Review29Test):
             self.assertIn('VERSION = "1.3.0"', f.read())
 
     def test_agents_download_failure_warns_but_updates(self):
+        digest = hashlib.sha256(self.NEW_ILINK.encode()).hexdigest()
         code, out = self._run_update(
-            "", ["ilink.py", "AGENTS.md"], None)
+            f"ilink.py sha256: {digest}", ["ilink.py", "AGENTS.md"], None)
         self.assertEqual(code, 0, out)
         self.assertIn("CONTRACT:AGENTS.md:download-failed", out)
         self.assertFalse(os.path.exists(os.path.join(DATA_DIR, "AGENTS.md.new")))

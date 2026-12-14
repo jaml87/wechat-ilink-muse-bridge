@@ -36,8 +36,7 @@ NEW_SH = "#!/usr/bin/env bash\necho new\n"
 RAW = {"ilink.py": NEW_ILINK, "watch": NEW_SH, "warm": NEW_SH,
        "agents": "# new contract\n"}
 COMPARE = {"files": [{"filename": "ilink.py"}]}
-# L12: release notes body used by the optional sha256 check. Default
-# carries no hash, so updates proceed with a warning (as before).
+# Release notes must carry a SHA-256; remote update tests explicitly opt in.
 RELEASE_NOTES = {"body": ""}
 
 
@@ -45,7 +44,8 @@ def fake_get_json(url):
     if "compare" in url:
         return COMPARE
     if "/releases/tags/" in url:
-        return RELEASE_NOTES
+        digest = hashlib.sha256((RAW["ilink.py"] or "").encode("utf-8")).hexdigest()
+        return {"body": f"ilink.py sha256: {digest}"} if not RELEASE_NOTES.get("body") else RELEASE_NOTES
     raise AssertionError(f"unexpected json url: {url}")
 
 
@@ -70,6 +70,8 @@ def run_update(tag, **kwargs):
 
 class UpdateToTest(unittest.TestCase):
     def setUp(self):
+        self._old_remote_update = os.environ.get("ILINK_ENABLE_REMOTE_UPDATES")
+        os.environ["ILINK_ENABLE_REMOTE_UPDATES"] = "1"
         ilink.BRIDGE = DATA_DIR
         ilink.VERSION = "1.2.0"
         ilink.UPDATE_OFFER_FILE = os.path.join(DATA_DIR, "update_offer.json")
@@ -99,6 +101,10 @@ class UpdateToTest(unittest.TestCase):
     def tearDown(self):
         ilink._github_get_json = self._real_json
         ilink._github_get_text = self._real_text
+        if self._old_remote_update is None:
+            os.environ.pop("ILINK_ENABLE_REMOTE_UPDATES", None)
+        else:
+            os.environ["ILINK_ENABLE_REMOTE_UPDATES"] = self._old_remote_update
 
     def read(self, path):
         with open(path) as f:
@@ -115,6 +121,14 @@ class UpdateToTest(unittest.TestCase):
         self.assertEqual(self.read(self.script), NEW_ILINK)
         self.assertEqual(self.read(self.script + ".bak-v1.3.0"), OLD_ILINK)
         self.assertFalse(os.path.exists(ilink.UPDATE_OFFER_FILE))
+
+    def test_missing_hash_refuses_update(self):
+        RELEASE_NOTES["body"] = "no hash"
+        code, out = run_update("v1.3.0", script_path=self.script)
+        RELEASE_NOTES["body"] = ""
+        self.assertEqual(code, 1)
+        self.assertIn("UPDATE_FAILED:verify:missing_sha256", out)
+        self.assertEqual(self.read(self.script), OLD_ILINK)
 
     def test_up_to_date(self):
         code, out = run_update("v1.2.0", script_path=self.script)
@@ -201,7 +215,14 @@ class UpdateToTest(unittest.TestCase):
             "# new contract\n")
 
     def test_compare_unavailable(self):
-        ilink._github_get_json = lambda url: None
+        def compare_missing_but_release_hash_available(url):
+            if "compare" in url:
+                return None
+            if "/releases/tags/" in url:
+                digest = hashlib.sha256(RAW["ilink.py"].encode("utf-8")).hexdigest()
+                return {"body": f"ilink.py sha256: {digest}"}
+            return None
+        ilink._github_get_json = compare_missing_but_release_hash_available
         code, out = run_update("v1.3.0", script_path=self.script,
                                hook_dir=self.hook_dir)
         self.assertEqual(code, 0)

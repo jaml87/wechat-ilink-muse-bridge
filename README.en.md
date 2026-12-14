@@ -110,12 +110,13 @@ keeps a stranger from talking their way onto the allowlist.
   (30 days / 10k entries, including the bot's own messages). Messages
   from before the cache existed can't be recovered afterwards — the
   server offers no fetch-by-id endpoint
-- **Subscription update reminders + one-sentence install** —
+- **Subscription update reminders (hardened build: no in-chat install)** —
   `version-check` queries the upstream latest Release; owners opt in by
-  replying "subscribe", notifications go only to subscribed owners once
-  per version, and replying "install update" installs the new release
-  in the background (verify everything first, then swap, roll back on
-  failure, state files untouched)
+  replying "subscribe", and notifications go only to subscribed owners
+  once per version. This hardened build disables installing updates from
+  WeChat: do not reply "install update". Upgrades use a separately
+  reviewed hardened ZIP, verified by SHA-256 through a trusted channel
+  and deployed manually by the owner
 - **Liveness watchdog** — the hook touches a heartbeat every run;
   `ilink.py watchdog` flags staleness after 30 minutes, a 15-minute
   cron reports the first sighting and the recovery, repeat staleness
@@ -346,23 +347,17 @@ The data directory defaults to `./data/` and can be overridden with the
   occasionally cut long-polling connections; the client must back off and
   reconnect (handled here — `POLL_ERROR` lines in the log are regulars and
   harmless).
-- **Updates: code auto-upgrades, the contract (AGENTS.md) does not**:
-  after subscribing to release reminders, a new release brings a WeChat
-  notification with a summary, and replying "安装更新" installs the new
-  ilink.py and hook scripts in the background (verify everything first,
-  then swap everything, roll back on failure, state files never
-  touched). But AGENTS.md currently cannot auto-upgrade and must be
-  changed manually — whenever a release changes the contract, the
-  updater downloads the new AGENTS.md to AGENTS.md.new in the deployment
-  directory for reference, and the post-update message says so
-  explicitly. Only release tags are installed, never the latest code on
-  main, and never from an arbitrary URL.
+- **Update policy (hardened build)**: release reminders can be checked
+  and subscribed to, but updates cannot be installed from a WeChat
+  conversation. The remote `update-to` path is disabled by default; the
+  owner supplies a separately reviewed hardened ZIP, verifies its
+  SHA-256 through a trusted channel, and deploys it manually.
 - **In-chat slash commands: not implemented**: unlike Telegram, WeChat
   shows no command menu when you type `/` — a slash command is just
   plain text with no discovery entry point. The bot is an LLM, so
   natural language already covers the same intents ("how are you
   doing?", "forget what I said above"); actions that must execute
-  exactly (subscribe/unsubscribe/install update) use exact keyword
+  exactly (subscribe/unsubscribe) use exact keyword
   matching instead of slashes.
 
 ## Incident log: the night the bot sent "--key"
