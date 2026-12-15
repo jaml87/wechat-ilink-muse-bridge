@@ -35,6 +35,18 @@ PENDING=$STATE_DIR/ilink-pending.json
 IDLE=${ILINK_WARM_IDLE:-900}
 TOTAL=${ILINK_WARM_TOTAL:-3600}
 POLL=${ILINK_WARM_POLL:-1}
+# Numeric env must be positive integers; anything else falls back to
+# the default with a stderr note instead of an arithmetic crash or a
+# busy loop (POLL=0/abc).
+for _pair in "IDLE 900" "TOTAL 3600" "POLL 1"; do
+  set -- $_pair
+  eval "_val=\$$1"
+  case "$_val" in
+    ''|*[!0-9]*|0)
+      echo "ilink-warm-wait: $1=$_val invalid, using $2" >&2
+      eval "$1=$2" ;;
+  esac
+done
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR" 2>/dev/null || true
 
@@ -45,7 +57,10 @@ now_s=$(date +%s)
 since=$now_s
 if [ -f "$WARM" ]; then
   prev=$(jq -r '.since // empty' "$WARM" 2>/dev/null || true)
-  [ -n "$prev" ] && since=$prev
+  case "$prev" in
+    ''|*[!0-9]*) : ;;  # malformed marker: ignore it
+    *) [ "$prev" -le "$now_s" ] && since=$prev ;;
+  esac
 fi
 activity=$now_s
 cap=$((since + TOTAL))

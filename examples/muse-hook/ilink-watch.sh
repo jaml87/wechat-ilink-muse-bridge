@@ -34,6 +34,10 @@ source "$HATCH_HOOK_RUNTIME"
 # Paths are parameterized for this public example. In production these point
 # at the bridge's data dir and the hook state dir.
 BRIDGE=${ILINK_DATA_DIR:-$HOME/wechat-ilink-data}
+# Every ilink.py subcommand must see the same data dir as $BRIDGE;
+# without this, poll/commit read <script dir>/data while the merge
+# helpers read $BRIDGE -- two different bridges.
+export ILINK_DATA_DIR="$BRIDGE"
 # Canonical name/default match `ilink.py health` (ILINK_HOOK_STATE_DIR,
 # ~/hooks/state) — the two MUST agree or health inspects an empty dir.
 # ILINK_HOOK_STATE is the legacy name, still honored as an alias.
@@ -91,7 +95,7 @@ trim_poll_log() {
   local n
   n=$(wc -l < "$POLLLOG" 2>/dev/null || echo 0)
   if [ "$n" -gt 500 ] 2>/dev/null; then
-    tail -n 500 "$POLLLOG" > "$POLLLOG.trim.$$" && mv "$POLLLOG.trim.$$" "$POLLLOG"
+    tail -n 500 "$POLLLOG" > "$POLLLOG.trim.$$" && chmod 600 "$POLLLOG.trim.$$" && mv "$POLLLOG.trim.$$" "$POLLLOG"
   fi
 }
 

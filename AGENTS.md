@@ -107,7 +107,7 @@ batch under this contract:
 - Reply only to the owner. Enforcement is in code, not on you: `poll`
   only queues senders allowlisted in `owner.json` (`owner_ids`), and
   every outbound command (`send`, `proactive`, `send-*`,
-  `proactive-*`, `typing`, `subscribe`) refuses a recipient who is not
+  `proactive-*`, `typing`, `subscribe`, `unsubscribe`) refuses a recipient who is not
   in `owner_ids` with `RECIPIENT_NOT_OWNER` — an empty allowlist denies
   everyone. Media sends also refuse sensitive local files (bridge
   state such as `session.json`/`owner.json`/`contacts.json`/`chatlog*`,
@@ -131,7 +131,9 @@ batch under this contract:
   Delivery may split into 2–3 short bubbles sent back-to-back when
   the content naturally segments (a reaction, the substance, a
   question) — like a human texting — but never one reply per incoming
-  message, and never split a single sentence across bubbles.
+  message, and never split a single sentence across bubbles. Keep a
+  single bubble under roughly 1800 characters; a longer report goes
+  as a file (`send-file`), not one giant bubble.
   Write short sentences first: break a long sentence into several
   short ones instead of dumping one long compound sentence. Lead with
   the conclusion, then the detail; plain words, no template phrasing
@@ -158,14 +160,15 @@ batch under this contract:
   (unsubscribe) — run `ilink.py subscribe <owner_id>` /
   `ilink.py unsubscribe <owner_id>` and let the reply BE the short
   confirmation ("已订阅，有新版时我会在微信上告诉你" /
-  "已取消订阅"), no extra chat on top. Also, when a
-  `subscribe_ask.json` marker exists and is fresher than 24 hours
-  (the welcome just asked the question), an affirmative owner reply
-  (是 / 好 / 好的 / 要 / 可以 / 订阅) means subscribe, and a negative
-  one (不 / 不用 / 算了 / 不要) means decline: run the matching
-  command — it clears the marker either way — and never ask again. A
-  marker older than 24 hours is stale: ignore it, do not interpret
-  the reply as a subscription answer. `version-check --notify` only
+  "已取消订阅"), no extra chat on top. Also, first run
+  `ilink.py subscribe-ask-status <owner_id>`: only when it prints
+  `ASK_OPEN` (the welcome just asked the question, within 24 hours)
+  does a bare affirmative owner reply (是 / 好 / 好的 / 要 / 可以 /
+  订阅) mean subscribe and a bare negative one (不 / 不用 / 算了 /
+  不要) mean decline — run the matching command, it clears the
+  marker either way, and never ask again. `ASK_NONE`/`ASK_STALE`
+  means the reply is ordinary chat; do not interpret it as a
+  subscription answer. `version-check --notify` only
   notifies subscribed owners, so never promise reminders to an
   unsubscribed owner.
 - **Remote self-update is disabled in this hardened bundle.** Do not run

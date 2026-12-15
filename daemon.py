@@ -64,6 +64,7 @@ Environment:
 """
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -78,7 +79,28 @@ except ImportError:  # non-Unix platforms have no flock; see below
     fcntl = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-MERGE_WINDOW = float(os.environ.get("MERGE_WINDOW", "25"))
+
+
+def _env_seconds(name, default):
+    """Positive finite seconds from the environment; anything else
+    (abc, empty, inf/nan, negative) falls back to the default with a
+    warning instead of crashing at import or wedging the loop."""
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if value != value or value in (float("inf"), float("-inf")) \
+            or value < 0:
+        print(f"WARNING: {name}={raw!r} is not a valid non-negative "
+              f"number; using {default}", file=sys.stderr)
+        return float(default)
+    return value
+
+
+MERGE_WINDOW = _env_seconds("MERGE_WINDOW", 25)
 
 # Shared driver lock (daemon vs. the Muse hook driver). Previously the
 # "hook and daemon must not run together" rule lived only in AGENTS.md
@@ -111,8 +133,8 @@ MERGE_WINDOW = float(os.environ.get("MERGE_WINDOW", "25"))
 #     the hook is alive.
 DRIVER_LOCK_NAME = "ilink-driver.lock"
 HOOK_HEARTBEAT_NAME = "ilink-heartbeat"
-HOOK_HEARTBEAT_STALE_SECS = float(
-    os.environ.get("ILINK_DRIVER_HEARTBEAT_STALE_SECS", "120"))
+HOOK_HEARTBEAT_STALE_SECS = _env_seconds(
+    "ILINK_DRIVER_HEARTBEAT_STALE_SECS", 120)
 
 
 def hook_state_dir():
@@ -448,11 +470,11 @@ def _load_history():
 def _save_history():
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = f"{HISTORY_FILE}.tmp-{os.getpid()}"
+        tmp = f"{HISTORY_FILE}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
         # os.open with 0600 from the first byte: the tmp holds recent
         # conversation text, so there must be no window where it sits
         # at default permissions waiting for a chmod.
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             with os.fdopen(fd, "w") as f:
                 json.dump(_history, f, ensure_ascii=False)
@@ -547,13 +569,19 @@ def llm_reply(user, text):
     )
     try:
         with _llm_urlopen(req, timeout=60) as resp:
-            # Stream with a hard cap (r3-p1): a broken/hostile endpoint
-            # must not exhaust memory with an unbounded body.
+            # Stream with a hard cap (r3-p1; same contract as
+            # ilink.py's _read_capped, duplicated because the daemon
+            # does not import ilink): a broken/hostile endpoint must
+            # not exhaust memory with an unbounded or slow-drip body.
             chunks, total = [], 0
+            deadline = time.monotonic() + 120
             while total <= LLM_MAX_RESPONSE_BYTES:
+                if time.monotonic() > deadline:
+                    raise ValueError("LLM response read timed out")
                 chunk = resp.read(min(65536, LLM_MAX_RESPONSE_BYTES + 1 - total))
                 if not chunk:
                     break
+                chunk = chunk[:LLM_MAX_RESPONSE_BYTES + 1 - total]
                 chunks.append(chunk)
                 total += len(chunk)
             if total > LLM_MAX_RESPONSE_BYTES:
