@@ -96,6 +96,7 @@ class StatsTests(unittest.TestCase):
             json.dump({"msgs": [{}, {}]}, f)
         rc, out = self._run()
         self.assertEqual(rc, 0)
+        self.assertIn(f"STATS version: v{ilink.VERSION}", out)
         self.assertIn("STATS chatlog today: 1 user / 1 bot lines", out)
         self.assertIn("STATS sends today: 2 ok / 1 failed", out)
         self.assertIn("STATS ledger: 2 entries", out)

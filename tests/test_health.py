@@ -91,9 +91,8 @@ class HealthTest(unittest.TestCase):
         code, out = run_health()
         self.assertEqual(code, 0)
         self.assertIn("probe: skipped (--offline)", out)
-        self.assertIn(
-            f"version: hardened {ilink.VERSION}-r{ilink.HARDENED_BUNDLE_REVISION}",
-            out)
+        self.assertIn(f"version: v{ilink.VERSION}", out)
+        self.assertNotIn("hardened", out)
         self.assertIn("verdict: OK", out)
 
     def test_state_dir_legacy_env_alias(self):

@@ -1047,13 +1047,14 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
 
 
 # --- Version check ----------------------------------------------------------
-# A deployed bridge notifies its own owner when the repo publishes a new
-# release. Release discipline: bump VERSION here BEFORE tagging the
-# release — a forgotten bump makes every deployment report itself
-# outdated forever, since the check compares this constant with the
-# latest release tag.
-VERSION = "1.3.2"
-HARDENED_BUNDLE_REVISION = "3-p6"
+# A deployed bridge notifies its own owner when this project's own
+# repo (jaml87/wechat-ilink-muse-bridge, maintained independently
+# from the upstream it forked from — the hardened 1.3.2-r3-p6 line)
+# publishes a new release. Release discipline: bump VERSION here
+# BEFORE tagging the release — a forgotten bump makes every
+# deployment report itself outdated forever, since the check
+# compares this constant with the latest release tag.
+VERSION = "2.0.0"
 # iLink protocol channel version. The official protocol parses only
 # the first three numeric segments as the openclaw-weixin plugin
 # version and treats the rest as a suffix, so another host must put
@@ -1143,43 +1144,87 @@ def _getconfig_ok(data):
             and "ret" in data)
 
 
-VERSION_CHECK_URL = ("https://api.github.com/repos/gfydfhcf/"
+VERSION_CHECK_URL = ("https://api.github.com/repos/jaml87/"
                      "wechat-ilink-muse-bridge/releases/latest")
+RELEASES_PAGE_URL = ("https://github.com/jaml87/"
+                     "wechat-ilink-muse-bridge/releases")
 VERSION_NOTIFY_FILE = os.path.join(BRIDGE, "version_notify.json")
 
 
 def _parse_version(s):
-    """'v1.2.0' -> (1, 2, 0). Unparseable segments become 0; missing
-    parts pad to three, so '1.2' compares equal to '1.2.0'."""
-    s = (s or "").strip().lstrip("vV")
-    parts = []
-    for seg in s.split(".")[:3]:
-        try:
-            parts.append(int(seg))
-        except ValueError:
-            parts.append(0)
+    """Parse a version string into a comparable key.
+
+    Rules (tightened for v2.0.0):
+    - non-strings and malformed strings are invalid and sort below
+      every valid version (never raise);
+    - an optional leading v/V and surrounding whitespace are fine;
+    - missing segments pad to three ("1.2" == "1.2.0"); extra
+      numeric segments count ("1.2.3.4" > "1.2.3", "1.2.3.0" ==
+      "1.2.3");
+    - a "-prerelease" suffix sorts below the same release
+      ("2.0.0-beta" < "2.0.0"), with semver identifier ordering;
+    - "+build" metadata is ignored for ordering.
+    """
+    invalid = (0, (), (0,))
+    if not isinstance(s, str):
+        return invalid
+    text = s.strip()
+    if text[:1] in ("v", "V"):
+        text = text[1:]
+    if not text:
+        return invalid
+    text = text.split("+", 1)[0]
+    core, dash, prerelease = text.partition("-")
+    segments = core.split(".")
+    if not segments or any(not seg.isdigit() for seg in segments):
+        return invalid
+    parts = [int(seg) for seg in segments]
     while len(parts) < 3:
         parts.append(0)
-    return tuple(parts)
+    while len(parts) > 3 and parts[-1] == 0:
+        parts.pop()
+    if dash:
+        identifiers = prerelease.split(".")
+        if any(not re.fullmatch(r"[0-9A-Za-z-]+", ident or "")
+               for ident in identifiers):
+            return invalid
+        pre_key = (0, tuple(
+            (0, int(ident), "") if ident.isdigit() else (1, 0, ident)
+            for ident in identifiers))
+    else:
+        pre_key = (1,)
+    return (1, tuple(parts), pre_key)
+
+
+def _is_valid_version(s):
+    """True when s parses as a version under _parse_version's rules."""
+    return _parse_version(s)[0] == 1
 
 
 def _compare_versions(a, b):
-    """-1 if a<b, 0 if equal, 1 if a>b (numeric segments only)."""
+    """-1 if a<b, 0 if equal, 1 if a>b. Invalid versions sort below
+    valid ones; two invalid versions compare equal."""
     pa, pb = _parse_version(a), _parse_version(b)
     return (pa > pb) - (pa < pb)
 
 
 def _fetch_latest_release():
-    """Return the latest release dict (tag_name, name, body, html_url),
-    or None on any failure (never raises: a background check must not
-    crash the caller)."""
+    """Return the latest release dict (tag_name, name, body, html_url)
+    from this project's own repo, {} when the repo has no release
+    yet (GitHub answers 404), or None on any other failure (never
+    raises: a background check must not crash the caller)."""
     try:
         req = urllib.request.Request(
             VERSION_CHECK_URL,
             headers={"User-Agent": "wechat-ilink-muse-bridge"})
         with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.load(resp)
-        return data if isinstance(data, dict) else None
+            data, complete = _read_capped(resp, GITHUB_MAX_BYTES)
+            if not complete:
+                return None
+            parsed = json.loads(data.decode())
+        return parsed if isinstance(parsed, dict) else None
+    except urllib.error.HTTPError as e:
+        return {} if e.code == 404 else None
     except Exception:
         return None
 
@@ -1187,9 +1232,10 @@ def _fetch_latest_release():
 def _update_notify_text(tag, rel):
     """Notification text for a new release: version, a short excerpt of
     the release notes (mechanical truncation to 800 chars, not a
-    curated summary), the release page link, and the install/postpone
-    question."""
-    body = (rel.get("body") or "").strip()
+    curated summary), the release page link, and the manual-upgrade
+    instruction (remote in-chat installation stays disabled)."""
+    body = rel.get("body") if isinstance(rel, dict) else None
+    body = body.strip() if isinstance(body, str) else ""
     excerpt = body[:800]
     if len(body) > 800:
         excerpt += "……"
@@ -1198,11 +1244,12 @@ def _update_notify_text(tag, rel):
         lines.append(f"【更新内容】{excerpt}")
     else:
         lines.append("【更新内容】（本次无更新说明）")
-    url = rel.get("html_url") or (
-        "https://github.com/gfydfhcf/wechat-ilink-muse-bridge"
-        f"/releases/tag/{tag}")
+    url = rel.get("html_url") if isinstance(rel, dict) else None
+    if not (isinstance(url, str)
+            and url.startswith(RELEASES_PAGE_URL + "/")):
+        url = f"{RELEASES_PAGE_URL}/tag/{tag}"
     lines.append(f"详情：{url}")
-    lines.append("本加固版已禁用微信内远程安装更新：请勿回复「安装更新」。如需升级，请在主聊天里提供审核过的加固包并核对 SHA-256 后手动部署。")
+    lines.append("已禁用微信内远程安装更新：请勿回复「安装更新」。如需升级，请在主聊天里确认后手动部署，并核对 SHA-256。")
     return "\n".join(lines)
 
 
@@ -1322,22 +1369,32 @@ def cmd_unsubscribe(owner_id):
 
 
 def cmd_version_check(notify=False):
-    """Compare local VERSION with the upstream latest release tag.
-    Prints UP_TO_DATE, UPDATE_AVAILABLE:<tag>, or
-    VERSION_CHECK_FAILED. With --notify and an update available, sends
-    one proactive notification to each SUBSCRIBED owner who has a
-    cached context_token and was not already notified for this tag.
-    Unsubscribed owners are never notified. A failed send is not
-    recorded, so the next check retries it (an offline bot's notice is
-    deferred, not lost). With --notify, the message also carries a
-    release-notes excerpt and the install question, and a successful
-    send writes an update_offer marker (tag, owners, time) that the
+    """Compare local VERSION with the latest release tag of this
+    project's own repo (jaml87/wechat-ilink-muse-bridge — never the
+    upstream fork parent). Prints UP_TO_DATE,
+    UPDATE_AVAILABLE:<tag>, or VERSION_CHECK_FAILED. No release yet
+    (404) and draft/prerelease payloads quietly report UP_TO_DATE;
+    a malformed or non-string tag reports VERSION_CHECK_FAILED
+    rather than guessing. With --notify and an update available,
+    sends one proactive notification to each SUBSCRIBED owner who
+    has a cached context_token and was not already notified for
+    this tag. Unsubscribed owners are never notified. A failed
+    send is not recorded, so the next check retries it (an offline
+    bot's notice is deferred, not lost). With --notify, the message
+    also carries a release-notes excerpt, and a successful send
+    writes an update_offer marker (tag, owners, time) that the
     worker uses to recognize an affirmative reply as 'install it'."""
     rel = _fetch_latest_release()
+    if rel == {}:
+        print("UP_TO_DATE")
+        return 0
     tag = (rel or {}).get("tag_name")
-    if not tag:
+    if not _is_valid_version(tag):
         print("VERSION_CHECK_FAILED")
         return 1
+    if rel.get("draft") or rel.get("prerelease"):
+        print("UP_TO_DATE")
+        return 0
     if _compare_versions(VERSION, tag) >= 0:
         print("UP_TO_DATE")
         return 0
@@ -1453,11 +1510,11 @@ def _clear_update_offer():
 # A deployment's local BRIDGE override is preserved across the swap
 # (the release file always carries the repo default); see
 # _preserve_bridge.
-UPDATE_RAW_BASE = ("https://raw.githubusercontent.com/gfydfhcf/"
+UPDATE_RAW_BASE = ("https://raw.githubusercontent.com/jaml87/"
                    "wechat-ilink-muse-bridge")
-UPDATE_COMPARE_URL = ("https://api.github.com/repos/gfydfhcf/"
+UPDATE_COMPARE_URL = ("https://api.github.com/repos/jaml87/"
                       "wechat-ilink-muse-bridge/compare")
-UPDATE_RELEASE_URL = ("https://api.github.com/repos/gfydfhcf/"
+UPDATE_RELEASE_URL = ("https://api.github.com/repos/jaml87/"
                       "wechat-ilink-muse-bridge/releases/tags")
 
 
@@ -1616,8 +1673,8 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     if os.environ.get("ILINK_ENABLE_REMOTE_UPDATES") != "1":
         print("UPDATE_DISABLED: remote updates are disabled; install a reviewed bundle")
         return 1
-    tag = (tag or "").strip()
-    if not tag or "/" in tag or ".." in tag:
+    tag = tag.strip() if isinstance(tag, str) else ""
+    if not tag or "/" in tag or ".." in tag or not _is_valid_version(tag):
         print("UPDATE_FAILED:bad_tag")
         return 1
     cmp = _compare_versions(VERSION, tag)
@@ -4296,7 +4353,7 @@ def cmd_health(offline=False):
     Exit code 0 = healthy, 1 = warnings, 2 = broken."""
     now = int(time.time())
     lines, warnings, problems = [], [], []
-    lines.append(f"version: hardened {VERSION}-r{HARDENED_BUNDLE_REVISION}")
+    lines.append(f"version: v{VERSION}")
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -4806,7 +4863,7 @@ def cmd_stats():
         today_start = int(time.mktime(time.strptime(today, "%Y-%m-%d")))
     except Exception:
         today_start = 0
-    out = ["STATS", f"version: hardened {VERSION}-r{HARDENED_BUNDLE_REVISION}"]
+    out = ["STATS", f"version: v{VERSION}"]
     user_n = bot_n = 0
     try:
         with open(os.path.join(BRIDGE, "chatlog.md")) as f:

@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -27,7 +28,7 @@ os.environ["ILINK_DATA_DIR"] = DATA_DIR
 os.environ["ILINK_HOOK_STATE_DIR"] = tempfile.mkdtemp(prefix="ilink-test-state-")
 import ilink  # noqa: E402
 
-RELEASE = {"tag": "v1.2.0"}
+RELEASE = {"tag": "v1.2.0", "extra": {}}
 SENDS = []
 MSGS = []
 REAL_URL_OPEN = urllib.request.urlopen
@@ -54,11 +55,17 @@ class FakeResp:
 def fake_urlopen(req, timeout=None):
     if RELEASE["tag"] is None:
         raise OSError("network down")
-    return FakeResp({
+    if RELEASE["tag"] == "404":
+        raise urllib.error.HTTPError(req.full_url, 404, "not found",
+                                     None, None)
+    payload = {
         "tag_name": RELEASE["tag"],
         "body": "修复了 X 问题\n新增 Y 功能",
-        "html_url": f"https://example.com/releases/{RELEASE['tag']}",
-    })
+        "html_url": ("https://github.com/jaml87/"
+                     f"wechat-ilink-muse-bridge/releases/tag/{RELEASE['tag']}"),
+    }
+    payload.update(RELEASE.get("extra") or {})
+    return FakeResp(payload)
 
 
 def fake_api(*args, **kwargs):
@@ -104,6 +111,7 @@ class VersionCheckTest(unittest.TestCase):
         ilink.api = fake_api
         urllib.request.urlopen = fake_urlopen
         RELEASE["tag"] = "v1.2.0"
+        RELEASE["extra"] = {}
         SENDS.clear()
         MSGS.clear()
 
@@ -115,6 +123,62 @@ class VersionCheckTest(unittest.TestCase):
         self.assertEqual(ilink._compare_versions("1.2.0", "1.3.0"), -1)
         self.assertEqual(ilink._compare_versions("1.10.0", "1.9.9"), 1)
         self.assertEqual(ilink._compare_versions("1.2", "1.2.0"), 0)
+
+    def test_version_compare_tightened(self):
+        # Prerelease sorts below the same release; build metadata
+        # does not affect ordering.
+        self.assertEqual(
+            ilink._compare_versions("2.0.0-beta", "2.0.0"), -1)
+        self.assertEqual(
+            ilink._compare_versions("2.0.0-alpha", "2.0.0-beta"), -1)
+        self.assertEqual(
+            ilink._compare_versions("2.0.0-alpha.1", "2.0.0-alpha"), 1)
+        self.assertEqual(
+            ilink._compare_versions("2.0.0+build5", "2.0.0"), 0)
+        # A fourth numeric segment counts; a trailing .0 does not.
+        self.assertEqual(
+            ilink._compare_versions("1.2.3.4", "1.2.3"), 1)
+        self.assertEqual(
+            ilink._compare_versions("1.2.3.0", "1.2.3"), 0)
+        # Non-strings / malformed versions never crash and sort low.
+        for bad in (None, 123, 1.5, "", "v", "1..2", "1.x.0",
+                    "-1.0.0", "1.2.3-", ["1.2.3"]):
+            with self.subTest(bad=bad):
+                self.assertFalse(ilink._is_valid_version(bad))
+                self.assertEqual(
+                    ilink._compare_versions(bad, "0.0.1"), -1)
+        self.assertEqual(ilink._compare_versions(None, "garbage"), 0)
+
+    def test_own_repo_urls(self):
+        self.assertIn("repos/jaml87/wechat-ilink-muse-bridge",
+                      ilink.VERSION_CHECK_URL)
+        self.assertNotIn("gfydfhcf", ilink.VERSION_CHECK_URL)
+        self.assertNotIn("gfydfhcf", ilink.UPDATE_RAW_BASE)
+        self.assertNotIn("gfydfhcf", ilink.UPDATE_COMPARE_URL)
+        self.assertNotIn("gfydfhcf", ilink.UPDATE_RELEASE_URL)
+
+    def test_no_release_yet_is_quiet_up_to_date(self):
+        RELEASE["tag"] = "404"
+        code, out = run_check(notify=True)
+        self.assertEqual(code, 0)
+        self.assertIn("UP_TO_DATE", out)
+        self.assertEqual(SENDS, [])
+
+    def test_prerelease_payload_is_quiet(self):
+        RELEASE["tag"] = "v9.9.9"
+        RELEASE["extra"] = {"prerelease": True}
+        code, out = run_check(notify=True)
+        self.assertEqual(code, 0)
+        self.assertIn("UP_TO_DATE", out)
+        self.assertEqual(SENDS, [])
+
+    def test_invalid_tag_fails_check(self):
+        for tag in ("not-a-version", 123, ""):
+            with self.subTest(tag=tag):
+                RELEASE["tag"] = tag
+                code, out = run_check()
+                self.assertEqual(code, 1)
+                self.assertIn("VERSION_CHECK_FAILED", out)
 
     def test_up_to_date(self):
         code, out = run_check()
@@ -149,7 +213,8 @@ class VersionCheckTest(unittest.TestCase):
         text = MSGS[0]["item_list"][0]["text_item"]["text"]
         self.assertIn("v1.3.0", text)
         self.assertIn("修复了 X 问题", text)
-        self.assertIn("https://example.com/releases/v1.3.0", text)
+        self.assertIn("https://github.com/jaml87/"
+                      "wechat-ilink-muse-bridge/releases/tag/v1.3.0", text)
         self.assertIn("安装更新", text)
         self.assertIn("已禁用微信内远程安装更新", text)
         # Offer marker: tag + owners + fresh timestamp.
