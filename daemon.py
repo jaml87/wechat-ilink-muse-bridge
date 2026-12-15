@@ -38,7 +38,7 @@ examples/muse-hook/ instead.
 
 Usage:
   python3 ilink.py qrcode && python3 ilink.py login <qrcode>   # once
-  python3 ilink.py bind          # once: 10-min window, first sender = owner
+  python3 ilink.py bind          # once: 10-min window, send back the challenge code
   python3 daemon.py              # log incoming bursts, reply nothing
   python3 daemon.py --echo       # reply once per burst (demo handler)
   python3 daemon.py --llm        # reply with an LLM (example handler)

@@ -238,7 +238,7 @@ class BindRetTest(ProtocolBase):
                 "message_id": 1, "message_type": 1,
                 "from_user_id": "owner-1", "context_token": "ctx",
                 "item_list": [{"type": 1,
-                               "text_item": {"text": "hi"}}]}],
+                               "text_item": {"text": "123456"}}]}],
              "get_updates_buf": "BUF-2"},
         ]
 
@@ -252,7 +252,7 @@ class BindRetTest(ProtocolBase):
         with mock.patch.object(ilink.time, "sleep"), \
                 contextlib.redirect_stdout(buf), \
                 contextlib.redirect_stderr(io.StringIO()):
-            code = ilink.cmd_bind(30)
+            code = ilink.cmd_bind(30, challenge_code="123456")
         self.assertEqual(code, 0)
         self.assertIn("BIND_OK:owner-1", buf.getvalue())
 

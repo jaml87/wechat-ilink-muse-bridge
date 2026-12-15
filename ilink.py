@@ -7,7 +7,9 @@ Usage:
                                # poll until confirmed (up to 300s), save token;
                                # PIN may also come from ILINK_VERIFY_CODE or,
                                # on a terminal, an interactive prompt
-  ilink.py bind [seconds]      # one 10-min owner-binding window (first sender wins + welcome)
+  ilink.py bind [seconds]      # one 10-min owner-binding window (challenge code + welcome)
+  ilink.py unknown-senders list|reject <id>  # approval queue: list / mark rejected
+  ilink.py owner-baseline      # record current owner set as the health baseline
   ilink.py poll                # fetch new messages since cursor (JSON; two-phase: see commit)
   ilink.py download-worker <task_id>  # background media download retry (spawned by poll)
   ilink.py download-done-merge <pending>  # hook helper: merge finished downloads into pending queue
@@ -48,6 +50,7 @@ Usage:
 import base64
 import contextlib
 import hashlib
+import hmac
 from datetime import datetime
 import functools
 import inspect
@@ -56,6 +59,8 @@ import json
 import os
 import random
 import re
+import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -239,15 +244,67 @@ def _validate_wechat_url(url):
     return str(url)
 
 class _WeChatRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect policy for protocol URLs. Every hop must stay on an
+    allowlisted *.weixin.qq.com HTTPS host. With same_host=True (API
+    requests, which carry the bearer token) a redirect to a DIFFERENT
+    host is refused outright: the Authorization header must never be
+    forwarded across hosts, even inside Tencent's domain, on the say-so
+    of a possibly polluted API response. Media CDN requests carry no
+    auth header and keep the allowlist-only policy, so CDN host
+    rotation keeps working."""
+
+    def __init__(self, same_host=False):
+        super().__init__()
+        self._same_host = same_host
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         _validate_wechat_url(newurl)
+        if self._same_host:
+            from urllib.parse import urlsplit
+            old_host = (urlsplit(req.full_url).hostname or "").lower()
+            new_host = (urlsplit(newurl).hostname or "").lower()
+            if new_host != old_host:
+                raise ValueError(
+                    "refusing cross-host redirect for API request")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-def _wechat_urlopen(request, timeout):
+def _wechat_urlopen(request, timeout, same_host_redirect=False):
     url = request.full_url if isinstance(request, urllib.request.Request) else request
     _validate_wechat_url(url)
-    opener = urllib.request.build_opener(_WeChatRedirectHandler())
+    opener = urllib.request.build_opener(
+        _WeChatRedirectHandler(same_host=same_host_redirect))
     return opener.open(request, timeout=timeout)
+
+
+def _single_line(value, limit=300):
+    """One printable line from a server-supplied string.
+
+    Login output is a line protocol (LOGIN_OK, VERIFY_URL:..., ...):
+    a server string containing a newline could forge a later protocol
+    line (e.g. a fake LOGIN_OK) for whatever parses stdout. Every
+    server-derived value printed during login goes through here:
+    control characters become spaces and the result is truncated."""
+    text = "".join(c if c.isprintable() else " " for c in str(value))
+    return text[:limit]
+
+
+def _print_verify_url(url):
+    """Surface a login verify_url only with its trust level attached.
+
+    A *.weixin.qq.com HTTPS URL prints as VERIFY_URL:<url>; anything
+    else (other host, plain http, relative path, non-string) prints as
+    VERIFY_URL_UNTRUSTED:<escaped> so the deployer never forwards a
+    phishing link to the user as if Tencent had issued it. Either way
+    the value is single-line escaped (see _single_line)."""
+    if isinstance(url, str):
+        try:
+            _validate_wechat_url(url)
+        except ValueError:
+            pass
+        else:
+            print(f"VERIFY_URL:{_single_line(url)}", flush=True)
+            return
+    print(f"VERIFY_URL_UNTRUSTED:{_single_line(url)}", flush=True)
 
 # MessageItemType: TEXT=1, IMAGE=2, VOICE=3, FILE=4, VIDEO=5
 ITEM_TYPE_NAMES = {1: "text", 2: "image", 3: "voice", 4: "file", 5: "video"}
@@ -706,6 +763,7 @@ def _dl_append_done(task, media_path):
         "file_name": task.get("file_name", ""),
         "media_path": media_path,
         "media_task_id": task["task_id"],
+        "queued_at": int(time.time()),
         "text": (f"[之前下载失败的{_dl_display_name(task)}已在后台重试成功"
                  f"（共尝试 {task.get('attempts_total')} 次），"
                  f"请查看并处理这个文件，并告诉用户已收到]"),
@@ -2064,22 +2122,112 @@ def mark_seen(ids):
         save_seen(merged, keep=max(SEEN_CAP, len(ids)))
 
 
+def _owner_file_status():
+    """(owner_ids, problem) from owner.json, shape-validated.
+
+    A missing file is (empty, None) — not bound yet, deny everyone.
+    A present-but-unparseable or wrong-shaped file is (empty,
+    problem): fail closed AND say so (health warns), instead of the
+    old behavior where valid-JSON-wrong-shape (a list, owner_ids as a
+    string) raised inside poll and wedged the whole batch, owner
+    messages included. owner_ids must be a list of non-empty string
+    ids (ints are coerced, bools/dicts/lists are not ids); the legacy
+    single owner_id is merged in. Any shape error empties the whole
+    allowlist: a half-trusted allowlist is worse than none."""
+    path = os.path.join(BRIDGE, "owner.json")
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return set(), None
+    except Exception:
+        return set(), "owner.json is corrupt (unparseable JSON)"
+    if not isinstance(data, dict):
+        return set(), "owner.json is not an object"
+    ids = []
+    raw_ids = data.get("owner_ids")
+    if raw_ids is not None:
+        if not isinstance(raw_ids, list):
+            return set(), "owner.json owner_ids is not a list"
+        for i in raw_ids:
+            if isinstance(i, bool) or not isinstance(i, (str, int)) \
+                    or not str(i):
+                return set(), "owner.json owner_ids holds a non-id entry"
+            ids.append(str(i))
+    primary = data.get("owner_id")
+    if primary is not None:
+        if isinstance(primary, bool) \
+                or not isinstance(primary, (str, int)) or not str(primary):
+            return set(), "owner.json owner_id is not an id"
+        ids.append(str(primary))
+    return set(ids), None
+
+
 def load_owner_ids():
     """The owner allowlist: owner.json's `owner_ids` (several accounts of
     the same human are fine), falling back to the legacy single
-    `owner_id`. A missing/empty owner.json yields an EMPTY set and poll
-    then denies everyone — deny-by-default is deliberate: the bot holds
-    the owner's memories and tools, so an unconfigured bridge must fail
-    closed, not open."""
+    `owner_id`. A missing/empty/corrupt/wrong-shaped owner.json yields
+    an EMPTY set and poll then denies everyone — deny-by-default is
+    deliberate: the bot holds the owner's memories and tools, so an
+    unconfigured bridge must fail closed, not open. Never raises:
+    shape problems are reported by health via _owner_file_status."""
+    return _owner_file_status()[0]
+
+
+UNKNOWN_SENDER_TTL = 30 * 86400  # pending/rejected entries older than
+# this (by last_seen) are pruned on the next write/list, so the
+# approval queue cannot accumulate strangers forever.
+
+
+def _unknown_senders_path():
+    return os.path.join(BRIDGE, "unknown_senders.json")
+
+
+def _valid_unknown_entry(ent):
+    """A usable approval-queue entry: dict with int timestamps/count.
+    status, when present, is 'pending' or 'rejected'."""
+    if not isinstance(ent, dict):
+        return False
+    for key in ("first_seen", "last_seen", "count"):
+        v = ent.get(key)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            return False
+    return ent.get("status", "pending") in ("pending", "rejected")
+
+
+def _load_unknown_senders():
+    """(book, problem, bad_entries): shape-validated approval queue.
+
+    Missing file -> ({}, None, 0). Unparseable or non-object top
+    level -> ({}, problem, 0) and callers must NOT write over it
+    (the file stays for inspection). Individual wrong-shaped
+    entries are counted in bad_entries and dropped from the returned
+    book, so one hand-edited entry cannot wedge recording for
+    everyone else; health reports the count until the next write
+    cleans them out."""
+    path = _unknown_senders_path()
     try:
-        with open(os.path.join(BRIDGE, "owner.json")) as f:
+        with open(path) as f:
             data = json.load(f)
+    except FileNotFoundError:
+        return {}, None, 0
     except Exception:
-        return set()
-    ids = list(data.get("owner_ids") or [])
-    if data.get("owner_id"):
-        ids.append(data["owner_id"])
-    return {str(i) for i in ids if i}
+        return {}, "unknown_senders.json is corrupt (unparseable JSON)", 0
+    if not isinstance(data, dict):
+        return {}, "unknown_senders.json is not an object", 0
+    book, bad = {}, 0
+    for sender, ent in data.items():
+        if _valid_unknown_entry(ent):
+            book[str(sender)] = ent
+        else:
+            bad += 1
+    return book, None, bad
+
+
+def _prune_unknown_senders(book, now):
+    """Drop entries not seen within UNKNOWN_SENDER_TTL. Returns book."""
+    return {k: v for k, v in book.items()
+            if now - v.get("last_seen", 0) <= UNKNOWN_SENDER_TTL}
 
 
 def note_unknown_sender(from_id):
@@ -2088,37 +2236,123 @@ def note_unknown_sender(from_id):
     This is the approval queue: the deployer reads the ids here and adds
     their own extra accounts to owner.json by hand. Only ids and counts
     are kept — never message content. Capped at the 100 most recent
-    senders so a flood cannot grow the file without bound."""
-    path = os.path.join(BRIDGE, "unknown_senders.json")
+    senders so a flood cannot grow the file without bound, and entries
+    expire after UNKNOWN_SENDER_TTL. A rejected sender stays rejected
+    (health stops nagging) even if they message again. Never raises:
+    recording a stranger must never wedge poll — a corrupt queue file
+    is left in place and the record is simply skipped."""
     try:
-        with open(path) as f:
-            book = json.load(f)
+        book, problem, _bad = _load_unknown_senders()
+        if problem:
+            return  # corrupt queue: preserve for inspection, skip record
+        now = int(time.time())
+        book = _prune_unknown_senders(book, now)
+        ent = book.get(str(from_id)) or {"first_seen": now, "count": 0}
+        ent["last_seen"] = now
+        ent["count"] = ent.get("count", 0) + 1
+        book[str(from_id)] = ent
+        if len(book) > 100:
+            book = dict(sorted(book.items(),
+                               key=lambda kv: kv[1].get("last_seen", 0))[-100:])
+        _atomic_write(_unknown_senders_path(),
+                      lambda f: json.dump(book, f))
     except Exception:
-        book = {}
-    if not _json_file_readable(path):
-        # Corrupt approval queue: leave it in place for inspection
-        # instead of overwriting it with just this sender.
-        return
+        pass  # best-effort bookkeeping; poll must go on
+
+
+def cmd_unknown_senders(action, sender_id=None):
+    """Approval-queue CLI: `unknown-senders list|reject <id>`.
+
+    list prints one line per entry (id, status, first/last seen,
+    count) after pruning expired entries. reject marks an entry
+    rejected so health stops reporting it as awaiting approval; the
+    sender is still denied by poll exactly as before — this only
+    manages the queue, it grants nothing. Approving stays a manual
+    owner.json edit confirmed in the main chat (a CLI here could not
+    tell the deployer from a prompt-injected worker anyway)."""
+    book, problem, bad = _load_unknown_senders()
+    if problem:
+        print(f"UNKNOWN_SENDERS_CORRUPT:{problem}")
+        return 1
     now = int(time.time())
-    ent = book.get(from_id) or {"first_seen": now, "count": 0}
-    ent["last_seen"] = now
-    ent["count"] = ent.get("count", 0) + 1
-    book[from_id] = ent
-    if len(book) > 100:
-        book = dict(sorted(book.items(),
-                           key=lambda kv: kv[1].get("last_seen", 0))[-100:])
-    _atomic_write(path, lambda f: json.dump(book, f))
+    pruned = _prune_unknown_senders(book, now)
+    if action == "list":
+        if pruned != book or bad:
+            try:
+                _atomic_write(_unknown_senders_path(),
+                              lambda f: json.dump(pruned, f))
+            except Exception:
+                pass
+        if not pruned:
+            print("UNKNOWN_SENDERS_EMPTY")
+            return 0
+        for sender in sorted(pruned,
+                             key=lambda k: pruned[k].get("last_seen", 0)):
+            ent = pruned[sender]
+            print(f"{sender} status={ent.get('status', 'pending')} "
+                  f"first_seen={ent.get('first_seen')} "
+                  f"last_seen={ent.get('last_seen')} "
+                  f"count={ent.get('count')}")
+        return 0
+    if action == "reject":
+        if not sender_id or str(sender_id) not in pruned:
+            print("UNKNOWN_SENDER_NOT_FOUND")
+            return 1
+        ent = pruned[str(sender_id)]
+        ent["status"] = "rejected"
+        ent["rejected_at"] = now
+        _atomic_write(_unknown_senders_path(),
+                      lambda f: json.dump(pruned, f))
+        print(f"UNKNOWN_SENDER_REJECTED:{sender_id}")
+        return 0
+    print("usage: ilink.py unknown-senders list|reject <id>",
+          file=sys.stderr)
+    return 2
+
+
+def _owner_baseline_path():
+    return os.path.join(BRIDGE, "owner_baseline.json")
+
+
+def _owner_set_hash(owner_ids):
+    return hashlib.sha256(
+        "\n".join(sorted(owner_ids)).encode("utf-8")).hexdigest()
+
+
+def cmd_owner_baseline():
+    """Record the current owner set as the health baseline.
+
+    health compares the live owner set against this hash and warns
+    when it changes (manual approval, hand edit, or something worse),
+    so an owner-set change is never silent. Run this after any
+    intentional owner.json change to acknowledge it. Only the hash
+    is stored, never the ids themselves."""
+    owners, problem = _owner_file_status()
+    if problem:
+        print(f"OWNER_BASELINE_FAILED:{problem}")
+        return 1
+    if not owners:
+        print("OWNER_BASELINE_FAILED:no owners configured")
+        return 1
+    _atomic_write(_owner_baseline_path(),
+                  lambda f: json.dump(
+                      {"hash": _owner_set_hash(owners),
+                       "count": len(owners),
+                       "at": int(time.time())}, f))
+    print(f"OWNER_BASELINE_OK:{len(owners)} owner(s)")
+    return 0
 
 
 # --- First-owner binding ----------------------------------------------------
 # Binding is a dedicated setup command, NOT part of normal polling: regular
 # poll stays deny-by-default forever. After QR login the deployer runs
-# `ilink.py bind`, which opens ONE bounded window (default 600s). The first
-# account to message the bot inside that window becomes the owner and gets
+# `ilink.py bind`, which opens ONE bounded window (default 600s) guarded
+# by a one-time 6-digit challenge code relayed through the main chat:
+# only the account that messages the code back becomes the owner and gets
 # the four-part welcome below. If the window lapses, bind exits with
 # BIND_TIMEOUT (exit 3) so the deploying agent can remind the human and run
-# bind again — an unattended, indefinitely open "first come wins" mode
-# would let a stranger seize a bridge whose owner file was lost.
+# bind again — an unattended, indefinitely open binding mode would let a
+# stranger seize a bridge whose owner file was lost.
 BIND_DEFAULT_SECONDS = 600
 WELCOME_MESSAGES = [
     "欢迎使用 WeChat iLink Muse Bridge！",
@@ -2308,12 +2542,75 @@ def _deliver_pending_welcome(token):
     return 0
 
 
-def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
-    """Open one owner-binding window and wait for the first message.
+BIND_CHALLENGE_MAX_WRONG = 10  # wrong 6-digit codes before the window closes
+BIND_DRIVER_HEARTBEAT_STALE_SECS = 120  # hook touches every run (~5s
+# cadence + up to 35s long-poll hold); fresher than this = driver live
+
+
+def _driver_heartbeat_fresh(now=None):
+    """True when the hook driver's heartbeat is fresh: a running
+    driver would consume the challenge-code message as an ordinary
+    turned-away sender, so bind must refuse to open its window."""
+    hb = os.path.join(_hook_state_dir(), "ilink-heartbeat")
+    try:
+        age = (now or time.time()) - os.path.getmtime(hb)
+    except OSError:
+        return False
+    return age <= BIND_DRIVER_HEARTBEAT_STALE_SECS
+
+
+def _preserve_corrupt_owner_file():
+    """Rename a present-but-corrupt/wrong-shaped owner.json aside
+    (0600) before bind writes a fresh one, so the damaged file stays
+    available for inspection instead of being silently overwritten.
+    Returns True when there is nothing to preserve or the rename
+    succeeded; False when the rename failed (bind must abort)."""
+    _owners, problem = _owner_file_status()
+    if not problem:
+        return True
+    path = _owner_path()
+    aside = f"{path}.corrupt-{int(time.time())}-{os.getpid()}"
+    try:
+        os.rename(path, aside)
+        os.chmod(aside, 0o600)
+    except OSError:
+        return False
+    print(f"BIND_OWNER_CORRUPT_PRESERVED:{os.path.basename(aside)}",
+          flush=True)
+    return True
+
+
+def _bind_message_text(m):
+    """Concatenated text items of one inbound message ('' if none)."""
+    parts = []
+    for item in m.get("item_list") or []:
+        if isinstance(item, dict) and item.get("type") == 1:
+            text = (item.get("text_item") or {}).get("text")
+            if isinstance(text, str):
+                parts.append(text)
+    return "".join(parts).strip()
+
+
+def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, challenge_code=None):
+    """Open one owner-binding window and wait for the challenge code.
+
+    The window generates a one-time 6-digit code (memory only, never
+    persisted), printed as BIND_CHALLENGE:<code> for the deployer to
+    relay to the human through the main chat. Only a sender who
+    messages that exact code back over WeChat becomes the owner —
+    proving they can see the main chat AND hold the WeChat account.
+    Everyone else (including wrong-code senders) joins the approval
+    queue and the window stays open; 10 wrong 6-digit codes close
+    the window (run bind again for a fresh code). There is no bypass
+    switch. Already-bound and welcome-resume paths are unchanged and
+    need no code. challenge_code is a test-only injection point; the
+    CLI never exposes it.
 
     Exit codes: 0 bound (or already bound), 1 error / welcome pending,
     2 token expired, 3 window timed out (remind the human, run again),
-    4 another bind window is already open."""
+    4 another bind window is already open, 5 driver heartbeat fresh
+    (stop the driver first), 6 challenge locked (too many wrong codes).
+    """
     owners = load_owner_ids()
     if owners and not load_bind_state():
         primary = sorted(owners)[0]
@@ -2340,9 +2637,17 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
             return 0
         if state:
             clear_bind_state()  # stale claim whose owner file is gone
+        if _driver_heartbeat_fresh():
+            print("BIND_DRIVER_ACTIVE: hook driver heartbeat is fresh; "
+                  "stop the driver, wait for the heartbeat to go "
+                  "stale, then run bind again", flush=True)
+            return 5
 
         wait_secs = max(0, int(wait_secs))
+        code = challenge_code or f"{secrets.randbelow(1000000):06d}"
+        wrong = 0
         print(f"BIND_WAITING:{wait_secs}", flush=True)
+        print(f"BIND_CHALLENGE:{code}", flush=True)
         deadline = time.time() + wait_secs
         buf = s.get("cursor", "")
         while time.time() < deadline:
@@ -2352,7 +2657,8 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
                             "base_info": _base_info()},
                            token=token, timeout=40)
             except Exception as e:
-                print(f"BIND_ERROR:{e}", file=sys.stderr, flush=True)
+                print(f"BIND_ERROR:{_single_line(e)}",
+                      file=sys.stderr, flush=True)
                 time.sleep(min(2, max(0, deadline - time.time())))
                 continue
             if _is_session_pause(data):
@@ -2371,21 +2677,37 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
             fresh, new_ids = filter_seen(data.get("msgs") or [])
             winner = None
             winner_ctx = None
+            last_ctx = {}
+            locked = False
             for m in fresh:
                 if m.get("message_type") != 1:
                     continue
                 sender = m.get("from_user_id")
                 if not sender:
                     continue
-                if winner is None:
+                sender = str(sender)
+                if m.get("context_token"):
+                    last_ctx[sender] = m["context_token"]
+                if winner is not None:
+                    if sender != winner:
+                        note_unknown_sender(sender)
+                    continue
+                text = _bind_message_text(m)
+                if hmac.compare_digest(text, code):
                     winner = sender
-                    winner_ctx = m.get("context_token")
-                elif sender == winner:
-                    winner_ctx = m.get("context_token") or winner_ctx
                 else:
-                    # Same batch, different sender: too late — the first
-                    # sender wins; this one joins the approval queue.
+                    # Not the code: approval queue, window stays open.
+                    # Only a wrong 6-digit code burns an attempt — a
+                    # plain "hi" (old habit) must not lock the human
+                    # out, and a stranger spamming text cannot either.
                     note_unknown_sender(sender)
+                    if re.fullmatch(r"\d{6}", text):
+                        wrong += 1
+                        if wrong >= BIND_CHALLENGE_MAX_WRONG:
+                            locked = True
+                            break
+            if winner is not None:
+                winner_ctx = last_ctx.get(winner)
             if winner is None:
                 # Nothing claimable in this batch: commit it and keep
                 # waiting, so the normal driver never replays it later.
@@ -2395,7 +2717,17 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
                         save_session(s)
                     mark_seen(new_ids)
                     buf = new_buf
+                if locked:
+                    print("BIND_CHALLENGE_LOCKED: too many wrong "
+                          "codes; run bind again for a fresh code",
+                          flush=True)
+                    return 6
                 continue
+            if not _preserve_corrupt_owner_file():
+                print("BIND_OWNER_CORRUPT_RENAME_FAILED: could not "
+                      "preserve the damaged owner.json; not binding",
+                      flush=True)
+                return 1
             # Claim first, welcome second: once owner.json exists the
             # window is closed to everyone else, whatever happens next.
             save_owner(winner)
@@ -2409,7 +2741,7 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
                 save_contacts(contacts)
             source_id = next(
                 (str(m.get("message_id")) for m in fresh
-                 if m.get("from_user_id") == winner
+                 if str(m.get("from_user_id")) == winner
                  and m.get("message_id") is not None),
                 str(int(time.time())))
             save_bind_state({
@@ -2425,7 +2757,6 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
         return 3
     finally:
         _release_bind_lock(lock)
-
 
 def headers(token=None, app_only=False):
     """Request headers. Normal bot API calls carry the app headers
@@ -2457,9 +2788,9 @@ def api(method, path, body=None, token=None, timeout=40,
     req = urllib.request.Request(_validate_wechat_url(url), data=data,
                                  headers=headers(token, app_only=app_only),
                                  method=method)
-    # Use the same redirect policy as media requests: never forward a
-    # bearer-authenticated API request to a host outside Tencent's allowlist.
-    with _wechat_urlopen(req, timeout=timeout) as r:
+    # Bearer-authenticated: redirects must stay on the SAME host (see
+    # _WeChatRedirectHandler), not merely inside Tencent's allowlist.
+    with _wechat_urlopen(req, timeout=timeout, same_host_redirect=True) as r:
         data, complete = _read_capped(r, API_MAX_BYTES)
         if not complete:
             raise ValueError("API response exceeded size cap or truncated")
@@ -2528,10 +2859,10 @@ def _print_qrcode(data):
     elif img.startswith("http"):
         try:
             _validate_wechat_url(img)
-            print(f"QR_URL:{img}")
+            print(f"QR_URL:{_single_line(img)}")
         except ValueError:
             print("QR_IMAGE_URL_REJECTED: non-allowlisted host", file=sys.stderr)
-    print(f"QR_CODE:{qrcode}")
+    print(f"QR_CODE:{_single_line(qrcode)}")
     return qrcode
 
 
@@ -2558,16 +2889,17 @@ def _save_login_session(st):
 
 def _validate_redirect_host(host):
     """Validate a scaned_but_redirect redirect_host. It must be a
-    bare *.weixin.qq.com host (no scheme, port, path, userinfo or
-    query — the polling URL is built as https://<host>/...), or
-    None when it must not be followed."""
+    bare ilinkai-family host (ilinkai.weixin.qq.com or a numbered IDC
+    sibling such as ilinkai2.weixin.qq.com — the redirect exists to
+    move polling between iLink IDCs, so an arbitrary *.weixin.qq.com
+    host is not acceptable here; no scheme, port, path, userinfo or
+    query either — the polling URL is built as https://<host>/...),
+    or None when it must not be followed."""
     if not isinstance(host, str):
         return None
     host = host.strip().lower().rstrip(".")
     if (not host or any(c in host for c in "/?#@: \t\r\n")
-            or not (host in WECHAT_ALLOWED_EXACT_HOSTS
-                    or any(host.endswith(s)
-                           for s in WECHAT_ALLOWED_HOST_SUFFIXES))):
+            or not re.fullmatch(r"ilinkai\d*\.weixin\.qq\.com", host)):
         return None
     try:
         _validate_wechat_url(f"https://{host}/")
@@ -2625,15 +2957,24 @@ def _read_verify_code(queued=None):
 def _follow_login_redirect(redirect):
     """Follow one server-driven login redirect. Returns the parsed JSON
     dict, or {} when the follow fails or yields nothing parseable.
-    Absolute URLs go direct; relative paths go through api()."""
+    Absolute URLs go direct but only to the exact login host
+    ilinkai.weixin.qq.com (a login redirect has no business sending
+    the deployer to any other host, Tencent-owned or not); relative
+    paths go through api() against the same host."""
     try:
         if not isinstance(redirect, str) or not redirect:
             return {}
         if redirect.startswith("http"):
+            from urllib.parse import urlsplit
+            _validate_wechat_url(redirect)
+            if (urlsplit(redirect).hostname or "").lower() != \
+                    "ilinkai.weixin.qq.com":
+                return {}
             req = urllib.request.Request(
-                _validate_wechat_url(redirect), method="GET",
+                redirect, method="GET",
                 headers=headers(app_only=True))
-            with _wechat_urlopen(req, timeout=35) as resp:
+            with _wechat_urlopen(req, timeout=35,
+                                 same_host_redirect=True) as resp:
                 data, complete = _read_capped(resp, API_MAX_BYTES)
                 if not complete:
                     return {}
@@ -2702,7 +3043,7 @@ def cmd_login(qrcode, wait_secs=300, verify_code=None):
         status = st.get("status")
         if not isinstance(status, str):
             status = None
-        print(f"SCAN_STATUS:{status}", flush=True)
+        print(f"SCAN_STATUS:{_single_line(status)}", flush=True)
         submitted_pin = pending_pin
         pending_pin = None
         # PIN challenge first: confirmed_but_need_verifycode must
@@ -2710,7 +3051,7 @@ def cmd_login(qrcode, wait_secs=300, verify_code=None):
         if ((status and "need_verifycode" in status)
                 or st.get("need_verify_code") or status == "verify_code"):
             if st.get("verify_url"):
-                print(f"VERIFY_URL:{st['verify_url']}", flush=True)
+                _print_verify_url(st["verify_url"])
             print("VERIFY_CODE_REQUIRED: enter the numeric PIN shown "
                   "in WeChat", flush=True)
             pin = _read_verify_code(queued_pin)
@@ -2758,8 +3099,8 @@ def cmd_login(qrcode, wait_secs=300, verify_code=None):
             host = _validate_redirect_host(st.get("redirect_host"))
             if host is None:
                 print("LOGIN_FAILED:redirect_host_rejected — "
-                      "redirect_host is not an allowlisted "
-                      "*.weixin.qq.com host", flush=True)
+                      "redirect_host is not an ilinkai*.weixin.qq.com "
+                      "host", flush=True)
                 return 1
             poll_base_url = f"https://{host}"
             print(f"LOGIN_REDIRECT_HOST:{host}", flush=True)
@@ -2768,7 +3109,7 @@ def cmd_login(qrcode, wait_secs=300, verify_code=None):
         if redirect:
             # Host/path only, never the query: a redirect URL may
             # carry credential material.
-            shown = str(redirect).split("?", 1)[0]
+            shown = _single_line(str(redirect).split("?", 1)[0])
             print(f"LOGIN_REDIRECT:{shown}", flush=True)
             followed = _follow_login_redirect(redirect)
             if (isinstance(followed, dict)
@@ -2782,12 +3123,12 @@ def cmd_login(qrcode, wait_secs=300, verify_code=None):
             continue
         if status in ("need_verify", "verify") or st.get("verify_url"):
             if st.get("verify_url"):
-                print(f"VERIFY_URL:{st['verify_url']}", flush=True)
+                _print_verify_url(st["verify_url"])
             time.sleep(2)
             continue
         if status in ("expired", "verify_code_blocked"):
             if refreshes >= 3:
-                print(f"LOGIN_FAILED:{status} — QR refresh limit "
+                print(f"LOGIN_FAILED:{_single_line(status)} — QR refresh limit "
                       "reached, start login again later", flush=True)
                 return 1
             refreshes += 1
@@ -2805,7 +3146,7 @@ def cmd_login(qrcode, wait_secs=300, verify_code=None):
             # original deadline with LOGIN_TIMEOUT.
             continue
         if status == "canceled":
-            print(f"LOGIN_FAILED:{status}")
+            print(f"LOGIN_FAILED:{_single_line(status)}")
             return 1
         # wait / scaned / anything unknown: keep polling. A scaned
         # reply after a PIN submission means the PIN was accepted;
@@ -2972,7 +3313,8 @@ def cmd_poll():
             t = item.get("type") or 0
             kind = ITEM_TYPE_NAMES.get(t, f"unknown_{t}")
             entry = {"from_user_id": from_id, "context_token": ctx, "kind": kind,
-                     "message_id": m.get("message_id")}
+                     "message_id": m.get("message_id"),
+                     "queued_at": int(time.time())}
             if t == 1:  # TEXT
                 entry["text"] = (item.get("text_item") or {}).get("text", "")
                 if entry["text"]:
@@ -4434,15 +4776,59 @@ def cmd_health(offline=False):
     except Exception:
         pass
 
-    lines.append(f"owners: {len(load_owner_ids())} allowlisted")
-    try:
-        with open(os.path.join(BRIDGE, "unknown_senders.json")) as f:
-            unknown = json.load(f)
-        if unknown:
-            lines.append(f"unknown senders: {len(unknown)} awaiting approval "
-                         "(unknown_senders.json)")
-    except Exception:
-        pass
+    owners, owner_problem = _owner_file_status()
+    lines.append(f"owners: {len(owners)} allowlisted")
+    if owner_problem:
+        warnings.append(
+            f"{owner_problem} — allowlist is empty, everyone is denied "
+            "until owner.json is fixed")
+    elif owners:
+        # Owner-set change detection: compare against the recorded
+        # baseline hash. First sighting records the baseline (a fresh
+        # bind must not warn); a later difference warns until the
+        # operator acknowledges it with `ilink.py owner-baseline`.
+        try:
+            with open(_owner_baseline_path()) as f:
+                baseline = json.load(f)
+            baseline_hash = baseline.get("hash") \
+                if isinstance(baseline, dict) else None
+        except FileNotFoundError:
+            baseline_hash = None
+            try:
+                _atomic_write(_owner_baseline_path(),
+                              lambda f: json.dump(
+                                  {"hash": _owner_set_hash(owners),
+                                   "count": len(owners),
+                                   "at": now}, f))
+                lines.append("owners: baseline recorded")
+            except Exception:
+                pass
+        except Exception:
+            baseline_hash = "unreadable"
+        if baseline_hash and baseline_hash != _owner_set_hash(owners):
+            warnings.append(
+                "owner set changed since the recorded baseline — if "
+                "this was an intentional approval/edit, acknowledge "
+                "with `ilink.py owner-baseline`; otherwise inspect "
+                "owner.json now")
+    unknown_book, unknown_problem, unknown_bad = _load_unknown_senders()
+    if unknown_problem:
+        warnings.append(
+            f"{unknown_problem} — approval queue is not being "
+            "recorded until it is fixed or moved away")
+    else:
+        pending_unknown = [e for e in unknown_book.values()
+                           if e.get("status", "pending") == "pending"]
+        if pending_unknown:
+            lines.append(
+                f"unknown senders: {len(pending_unknown)} awaiting "
+                "approval (unknown_senders.json)")
+        if unknown_bad:
+            warnings.append(
+                f"unknown_senders.json holds {unknown_bad} "
+                "wrong-shaped entr"
+                f"{'y' if unknown_bad == 1 else 'ies'} (ignored; "
+                "cleaned on next write)")
     try:
         _load_send_ledger()
     except LedgerCorrupt:
@@ -5063,6 +5449,16 @@ def main(argv):
         else:
             secs = BIND_DEFAULT_SECONDS
         return cmd_bind(secs)
+    if cmd == "unknown-senders":
+        if len(argv) > 2 and argv[2] == "list":
+            return cmd_unknown_senders("list")
+        if len(argv) > 3 and argv[2] == "reject":
+            return cmd_unknown_senders("reject", argv[3])
+        print("usage: ilink.py unknown-senders list|reject <id>",
+              file=sys.stderr)
+        return 2
+    if cmd == "owner-baseline":
+        return cmd_owner_baseline()
     if cmd == "poll":
         return cmd_poll()
     if cmd == "commit":

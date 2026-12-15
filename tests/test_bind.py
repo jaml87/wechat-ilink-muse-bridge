@@ -8,7 +8,8 @@ Run from the repo root:
 
 Pinned behavior (2026-10-23): binding is a dedicated, bounded setup
 window — NOT a permanent first-come mode in poll. Inside one window
-(default 600s) the first sender becomes the owner, is written to
+(default 600s) the sender who messages back the one-time 6-digit
+challenge code becomes the owner, is written to
 owner.json BEFORE the welcome goes out, and receives the welcome as
 three separate bubbles. The binding batch is only committed after the
 welcome completes; progress is persisted per bubble so a crash resumes
@@ -31,13 +32,16 @@ os.environ["ILINK_HOOK_STATE_DIR"] = tempfile.mkdtemp(prefix="ilink-test-state-"
 import ilink  # noqa: E402
 
 
-def make_msg(mid, sender, ctx=None):
+CHALLENGE = "123456"
+
+
+def make_msg(mid, sender, ctx=None, text=CHALLENGE):
     return {
         "message_id": mid,
         "message_type": 1,
         "from_user_id": sender,
         "context_token": ctx or f"ctx-{sender}",
-        "item_list": [{"type": 1, "text_item": {"text": "hi"}}],
+        "item_list": [{"type": 1, "text_item": {"text": text}}],
     }
 
 
@@ -70,7 +74,7 @@ class FakeAPI:
 def run_bind(wait_secs=5):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
-        code = ilink.cmd_bind(wait_secs)
+        code = ilink.cmd_bind(wait_secs, challenge_code=CHALLENGE)
     return code, buf.getvalue()
 
 
@@ -103,7 +107,7 @@ class BindTest(unittest.TestCase):
     def _restore(self):
         ilink.api = self._orig_api
 
-    def test_first_sender_binds_and_gets_three_welcomes(self):
+    def test_challenge_sender_binds_and_gets_welcomes(self):
         self.api.payloads = [{
             "msgs": [make_msg(11, "owner-1", "ctx-A"), make_msg(12, "owner-1", "ctx-B")],
             "get_updates_buf": "BUF-2",
@@ -111,6 +115,7 @@ class BindTest(unittest.TestCase):
         code, out = run_bind()
         self.assertEqual(code, 0)
         self.assertIn("BIND_WAITING:5", out)
+        self.assertIn(f"BIND_CHALLENGE:{CHALLENGE}", out)
         self.assertIn("BIND_OK:owner-1", out)
         owner = read_json("owner.json")
         self.assertEqual(owner["owner_id"], "owner-1")
@@ -130,7 +135,7 @@ class BindTest(unittest.TestCase):
         # No leftover claim state.
         self.assertEqual(read_json("bind_state.json"), {})
 
-    def test_first_sender_wins_other_sender_queued_for_approval(self):
+    def test_code_sender_wins_other_sender_queued_for_approval(self):
         self.api.payloads = [{
             "msgs": [make_msg(1, "first"), make_msg(2, "second")],
             "get_updates_buf": "BUF-2",

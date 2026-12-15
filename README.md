@@ -173,9 +173,10 @@ pip install -r requirements.txt
 python3 ilink.py qrcode
 python3 ilink.py login <qrcode-id>     # 登录态存入 data/session.json
 
-# 2. 绑定主人（必需）：开启 10 分钟绑定窗口，然后给机器人发一条任意消息。
-#    第一个发信的账号即成为 Owner，机器人会连发四条欢迎消息确认绑定（含一条订阅更新提醒的提问）；
-#    超时没人发消息会输出 BIND_TIMEOUT，再次运行本命令重开窗口即可。
+# 2. 绑定主人（必需）：开启 10 分钟绑定窗口，命令会打印一次性 6 位挑战码 BIND_CHALLENGE:<code>。
+#    把这个码告诉主人、让主人用微信把码原样发给机器人，发对码的账号才成为 Owner；
+#    机器人会连发四条欢迎消息确认绑定（含一条订阅更新提醒的提问）。
+#    超时没发码会输出 BIND_TIMEOUT，再次运行本命令重开窗口（换新码）即可。
 python3 ilink.py bind
 
 # 3. 起长轮询（--echo 是演示 handler，收到什么回什么）
@@ -201,14 +202,14 @@ LLM_API_KEY=sk-... python3 daemon.py --llm
 ```bash
 docker compose run --rm bot python3 ilink.py qrcode        # 扫码登录一次
 docker compose run --rm bot python3 ilink.py login <qrcode-id>
-docker compose run --rm bot python3 ilink.py bind          # 10 分钟内发条消息绑定主人
+docker compose run --rm bot python3 ilink.py bind          # 10 分钟内用微信发回挑战码绑定主人
 docker compose up -d                                        # 默认 --echo 模式
 ```
 
 单条命令速查：
 
 ```bash
-python3 ilink.py bind                                   # 绑定主人（10 分钟窗口，首个发信人成为 Owner）
+python3 ilink.py bind                                   # 绑定主人（10 分钟窗口，微信发回挑战码的账号成为 Owner）
 python3 ilink.py poll                                   # 拉一轮新消息（JSON）
 python3 ilink.py send <user_id> <context_token> -       # 发回复（正文走 stdin）
 python3 ilink.py proactive <user_id> -                  # 主动推送（正文走 stdin）
@@ -308,7 +309,8 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
 联系人缓存、媒体不下载；发信人的 ID 只会记进
 `data/unknown_senders.json` 待你人工确认添加。没配 `owner.json` 时
 **默认拒绝所有人**，先按快速开始第 2 步用 `bind` 完成绑定。绑定窗口
-只在部署时当场开启、限时 10 分钟——不要无人值守地开着窗口等人来。
+只在部署时当场开启、限时 10 分钟，且只有发回一次性挑战码的账号才能
+成为 Owner——不要无人值守地开着窗口等人来，挑战码也只在主聊天里转告。
 
 ## 致谢与参考
 

@@ -34,10 +34,14 @@ message as an ordinary turned-away sender. After login, run:
 python3 ilink.py bind            # opens one 600-second binding window
 ```
 
-The moment it prints `BIND_WAITING:600`, tell the user in your main
-chat: **"Deployment is ready — please send the bot any WeChat message
-within 10 minutes to bind this account as its owner."** Then wait for
-the command to finish:
+The moment it prints `BIND_WAITING:600` and `BIND_CHALLENGE:<code>`,
+tell the user in your main chat: **"Deployment is ready — please send
+the bot the 6-digit code <code> as a WeChat message within 10 minutes
+to bind this account as its owner."** Only the account that sends that
+exact code back becomes the owner; anyone else is turned away into the
+approval queue and the window stays open. The code is one-time and
+lives only in the bind process — relay it only in the main chat, never
+over WeChat. Then wait for the command to finish:
 
 - `BIND_OK:<id>` — bound. The bot has already sent the new owner a
   four-part welcome (a greeting; what being Owner means; "you can talk
@@ -45,12 +49,16 @@ the command to finish:
   reminders), the sender's context token is cached, and the binding
   message itself is consumed — it was just the knock on the door. Now
   start the driver (step 2) and ask the user for a normal test message.
-- `BIND_TIMEOUT` (exit code 3) — nobody messaged the bot within the
+- `BIND_TIMEOUT` (exit code 3) — the code never arrived within the
   10 minutes. Remind the user again and re-run `ilink.py bind` to open
-  a fresh window; repeat until it succeeds or the user says stop. The
-  first sender inside a window wins by design, which is only safe while
-  the deployer is present and the bot is brand new — never leave a bind
-  window running unattended, and never widen it.
+  a fresh window with a fresh code; repeat until it succeeds or the
+  user says stop. Never leave a bind window running unattended, and
+  never widen it.
+- `BIND_CHALLENGE_LOCKED` (exit code 6) — 10 wrong 6-digit codes were
+  sent; the window closed. Re-run `ilink.py bind` for a fresh code.
+- `BIND_DRIVER_ACTIVE` (exit code 5) — a driver heartbeat is fresh, so
+  a running hook/daemon would eat the code message. Stop the driver,
+  wait for the heartbeat to go stale, then re-run `ilink.py bind`.
 - `BIND_WELCOME_FAILED:<n>` — the owner IS already bound (`owner.json`
   is written), but a welcome bubble failed to send. Just re-run
   `ilink.py bind`: it resumes the unsent bubbles and finishes the

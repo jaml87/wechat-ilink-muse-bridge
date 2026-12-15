@@ -139,7 +139,7 @@ class LoginCompletionTest(unittest.TestCase):
             {"status": "confirmed", "bot_token": "tok-6"}]
         code, out = run_login()
         self.assertEqual(code, 0)
-        self.assertIn("VERIFY_URL:https://example.com/verify", out)
+        self.assertIn("VERIFY_URL_UNTRUSTED:https://example.com/verify", out)
         self.assertEqual(read_session()["bot_token"], "tok-6")
 
     def test_verify_code_resubmitted(self):
