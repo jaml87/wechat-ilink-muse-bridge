@@ -228,7 +228,7 @@ class LedgerTest(unittest.TestCase):
 
         path = os.path.join(DATA_DIR, "pic.jpg")
         with open(path, "wb") as f:
-            f.write(b"fake-jpeg")
+            f.write(b"\xff\xd8\xff" + b"fake-jpeg")
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})
         with mock.patch.object(ilink, "_upload_media", side_effect=fake_upload), \
                 mock.patch.object(ilink, "api", api):

@@ -267,6 +267,7 @@ class ObservabilityTest(Base):
         os.makedirs(tasks, exist_ok=True)
         with open(os.path.join(tasks, "t1.json"), "w") as f:
             json.dump({"task_id": "t1", "status": "active",
+                       "item_type": 4, "owner_id": "a", "item": {},
                        "file_name": "secret-name.pdf"}, f)
         with open(os.path.join(tasks, "t2.json"), "w") as f:
             f.write("{corrupt")

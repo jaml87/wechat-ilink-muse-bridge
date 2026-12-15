@@ -79,6 +79,11 @@ class HealthTest(unittest.TestCase):
                 os.remove(path)
         for name in os.listdir(STATE_DIR):
             os.remove(os.path.join(STATE_DIR, name))
+        # A bound owner is the healthy baseline (health now warns
+        # when nobody is bound).
+        with open(os.path.join(DATA_DIR, "owner.json"), "w") as f:
+            json.dump({"owner_id": "owner-1",
+                       "owner_ids": ["owner-1"]}, f)
 
     def test_no_session_is_bad(self):
         code, out = run_health()
@@ -206,7 +211,7 @@ class HealthTest(unittest.TestCase):
         self.assertIn("snapshot: v33, 30m old", out)
 
     def test_stale_snapshot_warns(self):
-        # Design C6: over 12h without a refresh means the hourly
+        # Design C6: over 6h without a refresh means the hourly
         # generator may have stopped — health must say so.
         write_session(bot_token="tok", login_at=int(time.time()) - 3600)
         write_snapshot(version="33", age_seconds=13 * 3600)

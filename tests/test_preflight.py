@@ -50,8 +50,8 @@ class PreflightTests(unittest.TestCase):
         return rc, buf.getvalue()
 
     def test_all_pass(self):
-        with mock.patch("urllib.request.urlopen",
-                         return_value=object()):
+        with mock.patch.object(ilink, "_wechat_urlopen",
+                         return_value=io.BytesIO(b"ok")):
             rc, out = self._run()
         self.assertEqual(rc, 0)
         self.assertIn("PREFLIGHT_OK", out)
@@ -59,29 +59,29 @@ class PreflightTests(unittest.TestCase):
     def test_http_error_still_counts_as_reachable(self):
         err = urllib.error.HTTPError("https://ilinkai.weixin.qq.com", 404,
                                      "Not Found", {}, io.BytesIO())
-        with mock.patch("urllib.request.urlopen", side_effect=err):
+        with mock.patch.object(ilink, "_wechat_urlopen", side_effect=err):
             rc, out = self._run()
         self.assertEqual(rc, 0)
         self.assertIn("PREFLIGHT network: PASS", out)
 
     def test_network_failure_fails(self):
-        with mock.patch("urllib.request.urlopen",
+        with mock.patch.object(ilink, "_wechat_urlopen",
                          side_effect=urllib.error.URLError("dns")):
             rc, out = self._run()
         self.assertEqual(rc, 1)
         self.assertIn("PREFLIGHT_FAILED: network", out)
 
     def test_missing_cryptography_fails(self):
-        with mock.patch("urllib.request.urlopen",
-                         return_value=object()), \
+        with mock.patch.object(ilink, "_wechat_urlopen",
+                         return_value=io.BytesIO(b"ok")), \
                 mock.patch.dict(sys.modules, {"cryptography": None}):
             rc, out = self._run()
         self.assertEqual(rc, 1)
         self.assertIn("PREFLIGHT_FAILED: cryptography", out)
 
     def test_old_python_fails(self):
-        with mock.patch("urllib.request.urlopen",
-                         return_value=object()), \
+        with mock.patch.object(ilink, "_wechat_urlopen",
+                         return_value=io.BytesIO(b"ok")), \
                 mock.patch.object(sys, "version_info",
                                   (3, 9, 0, "final", 0)):
             rc, out = self._run()
@@ -91,8 +91,8 @@ class PreflightTests(unittest.TestCase):
     def test_unwritable_dirs_fail(self):
         ilink.BRIDGE = "/nonexistent-xyz-dir"
         ilink.MEDIA_DIR = "/nonexistent-xyz-media"
-        with mock.patch("urllib.request.urlopen",
-                         return_value=object()):
+        with mock.patch.object(ilink, "_wechat_urlopen",
+                         return_value=io.BytesIO(b"ok")):
             rc, out = self._run()
         self.assertEqual(rc, 1)
         self.assertIn("data dir", out)

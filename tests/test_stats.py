@@ -85,7 +85,9 @@ class StatsTests(unittest.TestCase):
             "k1": {"client_id": "c1", "at": now, "result": "ok"},
             "k2": {"client_id": "c2", "at": now, "result": "ok"}}))
         self._write("quote_cache.json", json.dumps({
-            "by_id": {"m1": {}, "m2": {}}, "by_svr": {"s1": "m1"}}))
+            "by_id": {"m1": {"text": "a", "kind": "text", "at": now},
+                      "m2": {"text": "b", "kind": "text", "at": now}},
+            "by_svr": {"s1": "m1"}}))
         os.makedirs(ilink.MEDIA_DIR, exist_ok=True)
         for name, size in (("a.jpg", 100), ("b.mp4", 200)):
             with open(os.path.join(ilink.MEDIA_DIR, name), "wb") as f:

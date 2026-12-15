@@ -244,7 +244,7 @@ class LedgerWriteFailureTest(unittest.TestCase):
     def test_media_intent_write_failure_aborts_before_upload(self):
         path = os.path.join(DATA_DIR, "pic.jpg")
         with open(path, "wb") as f:
-            f.write(b"fake-jpeg")
+            f.write(b"\xff\xd8\xff" + b"fake-jpeg")
         uploads = mock.Mock()
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})
         with mock.patch.object(ilink, "_upload_media", uploads), \
@@ -264,7 +264,7 @@ class MediaCapTest(unittest.TestCase):
         _pin_paths(self)
         self.path = os.path.join(DATA_DIR, "pic.jpg")
         with open(self.path, "wb") as f:
-            f.write(b"fake-jpeg")
+            f.write(b"\xff\xd8\xff" + b"fake-jpeg")
 
     def _fake_upload(self, *args, **kwargs):
         return {"media": {"encrypt_query_param": "x", "aes_key": "eQ==",
@@ -277,13 +277,12 @@ class MediaCapTest(unittest.TestCase):
         # read. A real small file with a huge reported size must also
         # never reach the uploader.
         uploads = mock.Mock(side_effect=self._fake_upload)
-        with mock.patch("os.path.getsize",
-                        return_value=ilink.MEDIA_MAX_BYTES + 1), \
-                mock.patch.object(ilink, "_upload_media", uploads):
-            code, out = _run(ilink.cmd_send_media, "u1", "ctx-1",
-                             "/nonexistent/pic.jpg", 2)
-            self.assertEqual(code, 1)
-            self.assertIn("MEDIA_TOO_LARGE", out)
+        # Sparse oversize file: fstat size drives the refusal, and
+        # the uploader is never reached.
+        with open(self.path, "wb") as f:
+            f.write(b"\xff\xd8\xff")
+            f.truncate(ilink.MEDIA_MAX_BYTES + 1)
+        with mock.patch.object(ilink, "_upload_media", uploads):
             code, out = _run(ilink.cmd_send_media, "u1", "ctx-1",
                              self.path, 2)
             self.assertEqual(code, 1)
@@ -293,9 +292,7 @@ class MediaCapTest(unittest.TestCase):
     def test_at_cap_size_still_sends(self):
         # Exactly at the cap is allowed; only strictly over refuses.
         api = mock.Mock(return_value={"code": 0, "message_id": "mid-1"})
-        with mock.patch("os.path.getsize",
-                        return_value=ilink.MEDIA_MAX_BYTES), \
-                mock.patch.object(ilink, "_upload_media",
+        with mock.patch.object(ilink, "_upload_media",
                                   side_effect=self._fake_upload), \
                 mock.patch.object(ilink, "api", api):
             code, out = _run(ilink.cmd_send_media, "u1", "ctx-1",

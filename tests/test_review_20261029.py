@@ -222,8 +222,14 @@ class BindLockTest(Review29Test):
             content = json.load(f)
         self.assertEqual(content["pid"], os.getpid())
         self.assertEqual(content["token"], token)
+        # flock semantics: a second acquire while held fails, and
+        # release unlocks without deleting the file (unlink races).
+        self.assertIsNone(ilink._acquire_bind_lock())
         ilink._release_bind_lock(lock)
-        self.assertFalse(os.path.exists(ilink._bind_lock_path()))
+        self.assertTrue(os.path.exists(ilink._bind_lock_path()))
+        lock2 = ilink._acquire_bind_lock()
+        self.assertIsNotNone(lock2)
+        ilink._release_bind_lock(lock2)
 
     def test_stale_lock_with_dead_pid_is_taken_over(self):
         with open(ilink._bind_lock_path(), "w") as f:
@@ -235,15 +241,17 @@ class BindLockTest(Review29Test):
         self.assertIsNotNone(lock)
         ilink._release_bind_lock(lock)
 
-    def test_old_lock_with_live_pid_is_not_stolen(self):
+    def test_leftover_lock_file_with_live_pid_is_acquirable(self):
+        # flock, not pid probing: a leftover file (old scheme or a
+        # crashed holder) never blocks a new window.
         with open(ilink._bind_lock_path(), "w") as f:
             json.dump({"pid": os.getpid(), "token": "mine",
                        "started_at": 1}, f)
         old = time.time() - 3600
         os.utime(ilink._bind_lock_path(), (old, old))
-        self.assertIsNone(ilink._acquire_bind_lock())
-        self.assertTrue(os.path.exists(ilink._bind_lock_path()))
-        os.unlink(ilink._bind_lock_path())
+        lock = ilink._acquire_bind_lock()
+        self.assertIsNotNone(lock)
+        ilink._release_bind_lock(lock)
 
     def test_release_with_wrong_token_keeps_file(self):
         lock = ilink._acquire_bind_lock()

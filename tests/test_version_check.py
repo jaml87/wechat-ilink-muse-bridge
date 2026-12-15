@@ -31,7 +31,7 @@ import ilink  # noqa: E402
 RELEASE = {"tag": "v1.2.0", "extra": {}}
 SENDS = []
 MSGS = []
-REAL_URL_OPEN = urllib.request.urlopen
+REAL_GITHUB_OPEN = ilink._github_urlopen
 
 
 class FakeResp:
@@ -109,14 +109,14 @@ class VersionCheckTest(unittest.TestCase):
         with open(os.path.join(DATA_DIR, "owner.json"), "w") as f:
             json.dump({"owner_ids": ["owner-1"]}, f)
         ilink.api = fake_api
-        urllib.request.urlopen = fake_urlopen
+        ilink._github_urlopen = fake_urlopen
         RELEASE["tag"] = "v1.2.0"
         RELEASE["extra"] = {}
         SENDS.clear()
         MSGS.clear()
 
     def tearDown(self):
-        urllib.request.urlopen = REAL_URL_OPEN
+        ilink._github_urlopen = REAL_GITHUB_OPEN
 
     def test_version_compare(self):
         self.assertEqual(ilink._compare_versions("1.2.0", "v1.2.0"), 0)
