@@ -31,6 +31,7 @@ Usage:
   ilink.py rollback [--hook-dir <dir>]  # restore ilink.py (+ hook scripts) from newest .bak-* backup (exit 0 ok / 1 fail)
   ilink.py stats  # offline snapshot: today's exchanges/sends, ledger, quote cache, media, session, queue (exit 0)
   ilink.py preflight  # pre-login env check: Python, cryptography, network, writable dirs (exit 0 ok / 1 fail)
+  ilink.py subscribe-ask-status <owner_id>  # ASK_OPEN/ASK_NONE/ASK_STALE for the subscribe window
   ilink.py proactive-video <to> <path>    # proactive video via cached ctx
   ilink.py proactive-voice <to> <path> <playtime_ms>   # proactive voice (dropped by channel, see send-voice)
 
@@ -79,14 +80,27 @@ BASE_URL = "https://ilinkai.weixin.qq.com"
 # Data directory (session token, contacts cache, downloaded media).
 # Override with the ILINK_DATA_DIR environment variable. Everything in here is
 # PRIVATE (the session file is a login credential) — never commit it.
-BRIDGE = os.environ.get(
-    "ILINK_DATA_DIR",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"),
-)
-os.makedirs(BRIDGE, mode=0o700, exist_ok=True)
-os.chmod(BRIDGE, 0o700)
-os.makedirs(os.path.join(BRIDGE, "media"), mode=0o700, exist_ok=True)
-os.chmod(os.path.join(BRIDGE, "media"), 0o700)
+def _resolve_bridge_dir():
+    """Data dir from ILINK_DATA_DIR (empty = default, ~ expanded).
+    A misconfigured value fails with one CONFIG_ERROR line naming
+    the variable, not a traceback before main() even runs."""
+    raw = os.environ.get("ILINK_DATA_DIR") or ""
+    path = os.path.expanduser(raw) if raw.strip() else os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "data")
+    try:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+        media = os.path.join(path, "media")
+        os.makedirs(media, mode=0o700, exist_ok=True)
+        os.chmod(media, 0o700)
+    except OSError as e:
+        print(f"CONFIG_ERROR:ILINK_DATA_DIR={raw!r}: {e}",
+              file=sys.stderr)
+        raise SystemExit(2)
+    return path
+
+
+BRIDGE = _resolve_bridge_dir()
 SESSION_FILE = os.path.join(BRIDGE, "session.json")
 CONTACTS_FILE = os.path.join(BRIDGE, "contacts.json")  # from_user_id -> {context_token, updated_at}
 SEEN_FILE = os.path.join(BRIDGE, "seen_ids.json")  # delivered inbound message_ids (dedupe)
@@ -119,21 +133,82 @@ API_MAX_BYTES = 10 * 1024 * 1024
 GITHUB_MAX_BYTES = 5 * 1024 * 1024
 
 
-def _read_capped(stream, max_bytes, expected=None):
+def _is_number(value):
+    """Finite int/float, never bool (JSON true is not a timestamp)."""
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and value == value and abs(value) != float("inf"))
+
+
+def _valid_epoch(value, now=None, future_slack=300):
+    """A plausible epoch-seconds timestamp: numeric, positive, and not
+    implausibly far in the future (clock rollback / hand edits must
+    not make entries immortal or silence alerts forever)."""
+    if not _is_number(value):
+        return False
+    now = int(time.time()) if now is None else now
+    return 0 < value <= now + future_slack
+
+
+def _new_client_id():
+    """64-bit random client_id (was 32-bit: birthday collisions inside
+    the server dedupe window could swallow a distinct message)."""
+    return f"muse-wechat-{secrets.token_hex(8)}"
+
+
+@contextlib.contextmanager
+def _best_effort_file_lock(lock_path, blocking=False):
+    """flock for best-effort state files (delivery pending, contacts,
+    session merges, audit/diag trimming). Yields True when the lock is
+    held. Never raises and never blocks a send/poll indefinitely:
+    with blocking=False a contended lock yields False and the caller
+    degrades (skip or proceed unlocked) per its own policy."""
+    fd = None
+    locked = False
+    if fcntl is not None:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX
+                        | (0 if blocking else fcntl.LOCK_NB))
+            locked = True
+        except Exception:
+            locked = False
+    try:
+        yield locked
+    finally:
+        if fd is not None:
+            try:
+                if locked:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
+
+def _read_capped(stream, max_bytes, expected=None, deadline=None):
     """Read at most max_bytes+1 bytes from stream, in 64KiB chunks.
 
     Returns (data, complete). complete is False when the connection
     dropped mid-body (data holds the partial bytes, for the media
-    resume path) or when the body exceeded max_bytes (data is then
+    resume path), when the body exceeded max_bytes (data is then
     exactly max_bytes+1 bytes, so callers' existing >cap checks fire
-    without the rest of the body ever entering memory). Chunked
+    without the rest of the body ever entering memory), or when the
+    optional monotonic deadline passes (slow-drip bodies: the socket
+    timeout alone never fires if bytes keep trickling). Chunked
     read(n) does not raise IncompleteRead on a dropped connection the
     way read() does, so when the caller knows the declared length it
-    passes expected= and a short body counts as incomplete."""
+    passes expected= and a short body counts as incomplete. Chunks
+    are truncated to the remaining allowance even if the stream
+    returns more than asked, so the cap is self-enforced."""
     from http.client import IncompleteRead
     chunks = []
     total = 0
     while total <= max_bytes:
+        if deadline is not None and time.monotonic() > deadline:
+            return b"".join(chunks), False
         try:
             chunk = stream.read(min(65536, max_bytes + 1 - total))
         except IncompleteRead as e:
@@ -142,6 +217,7 @@ def _read_capped(stream, max_bytes, expected=None):
             return b"".join(chunks), False
         if not chunk:
             return b"".join(chunks), expected is None or total >= expected
+        chunk = chunk[: max_bytes + 1 - total]
         chunks.append(chunk)
         total += len(chunk)
     return b"".join(chunks), False
@@ -158,64 +234,146 @@ def _diag_write(record):
 
     Diagnostics must never break polling: every failure is swallowed.
     Records contain structure only -- never sender/message ids, message
-    text, file names, URLs, or tokens."""
+    text, file names, URLs, or tokens. Trimming is byte-based (keep
+    roughly the newest half-cap of complete lines), atomic, and runs
+    under a lock shared with appends, so concurrent poll
+    + download-worker writers cannot lose or tear records; a writer
+    that cannot get the lock still appends (append is atomic enough)
+    and simply skips trimming this round."""
     try:
-        line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-        try:
-            if os.path.getsize(INBOUND_DIAG_FILE) > INBOUND_DIAG_CAP_BYTES:
-                with open(INBOUND_DIAG_FILE) as f:
-                    tail = f.readlines()[-500:]
-                with open(INBOUND_DIAG_FILE, "w") as f:
-                    f.writelines(tail)
-        except OSError:
-            pass
-        fd = os.open(INBOUND_DIAG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.write(fd, line.encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.chmod(INBOUND_DIAG_FILE, 0o600)
+        line = (json.dumps(record, ensure_ascii=False, sort_keys=True)
+                + "\n").encode("utf-8")
+        with _best_effort_file_lock(
+                os.path.join(BRIDGE, "inbound_diag.lock"),
+                blocking=True) as locked:
+            try:
+                size = os.path.getsize(INBOUND_DIAG_FILE)
+            except OSError:
+                size = 0
+            if locked and size > INBOUND_DIAG_CAP_BYTES:
+                try:
+                    keep = INBOUND_DIAG_CAP_BYTES // 2
+                    with open(INBOUND_DIAG_FILE, "rb") as f:
+                        f.seek(max(0, size - keep))
+                        tail = f.read()
+                    nl = tail.find(b"\n")
+                    tail = tail[nl + 1:] if nl >= 0 else b""
+                    tmp = (f"{INBOUND_DIAG_FILE}.tmp-{os.getpid()}-"
+                           f"{secrets.token_hex(4)}")
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT
+                                 | os.O_EXCL, 0o600)
+                    try:
+                        os.write(fd, tail)
+                    finally:
+                        os.close(fd)
+                    os.replace(tmp, INBOUND_DIAG_FILE)
+                except OSError:
+                    pass
+            fd = os.open(INBOUND_DIAG_FILE,
+                         os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                view = memoryview(line)
+                while view:
+                    view = view[os.write(fd, view):]
+            finally:
+                os.close(fd)
+            os.chmod(INBOUND_DIAG_FILE, 0o600)
     except Exception:
         pass
 
 
 def _diag_media(item_type, reason, **extra):
     """Desensitized media-download outcome: reason category and sizes
-    only -- never the URL, query string, aes key, or file name."""
-    rec = {"ts": int(time.time()), "event": "media_error",
-           "item_type": item_type, "reason": reason}
-    rec.update(extra)
+    only -- never the URL, query string, aes key, or file name.
+    Fixed fields win over extra (no reserved-key override), and
+    last_err keeps only its category prefix, never raw exception
+    text (which could embed a download URL)."""
+    rec = dict(extra)
+    if "last_err" in rec:
+        rec["last_err"] = str(rec["last_err"]).split(":", 1)[0][:60]
+    rec.update({"ts": int(time.time()), "event": "media_error",
+                "item_type": item_type, "reason": reason})
     _diag_write(rec)
 
 
+_DIAG_KEY_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+
+def _diag_keys(mapping):
+    """Key names for diag: identifier-shaped names only, capped count;
+    anything else (a server shape change smuggling values into key
+    position) collapses to a count, never the raw string."""
+    names, other = [], 0
+    for k in mapping.keys():
+        if isinstance(k, str) and _DIAG_KEY_RE.match(k):
+            names.append(k)
+        else:
+            other += 1
+    out = sorted(names)[:32]
+    if other or len(names) > 32:
+        out.append(f"<other:{other + max(0, len(names) - 32)}>")
+    return out
+
+
 def _diag_inbound(m):
-    """Log the shape of one inbound message: types and key names only."""
-    items = []
-    for item in m.get("item_list") or []:
-        if not isinstance(item, dict):
-            items.append({"item_not_dict": type(item).__name__})
-            continue
-        t = item.get("type") or 0
-        info = {"type": t, "keys": sorted(str(k) for k in item.keys())}
-        sub = item.get(ITEM_KEY.get(t, "")) or {}
-        if isinstance(sub, dict) and sub:
-            info["sub_keys"] = sorted(str(k) for k in sub.keys())
-            media = sub.get("media") or {}
-            if isinstance(media, dict) and media:
-                info["media_keys"] = sorted(str(k) for k in media.keys())
-                info["has_aes_key"] = bool(media.get("aes_key") or sub.get("aeskey"))
-                info["has_download_url"] = bool(
-                    media.get("full_url") or media.get("encrypt_query_param"))
-            if t == 4:
-                fname = sub.get("file_name") or ""
-                cand = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
-                info["file_ext"] = cand if cand.isalnum() and len(cand) <= 8 else "other"
-                info["file_len_present"] = "len" in sub
-        items.append(info)
-    _diag_write({"ts": int(time.time()), "event": "inbound",
-                 "message_type": m.get("message_type"),
-                 "msg_keys": sorted(str(k) for k in m.keys()),
-                 "item_count": len(items), "items": items})
+    """Log the shape of one inbound message: types and key names only.
+    Construction is inside the never-break-polling envelope too: a
+    malformed item (unhashable type, non-string file_name, ...) logs
+    one failure record instead of wedging the whole batch."""
+    try:
+        raw_items = m.get("item_list") or []
+        if not isinstance(raw_items, list):
+            raw_items = []
+        items = []
+        for item in raw_items[:20]:
+            if not isinstance(item, dict):
+                items.append({"item_not_dict": type(item).__name__})
+                continue
+            t = item.get("type")
+            if isinstance(t, bool) or not isinstance(t, int):
+                items.append({"type": f"<{type(t).__name__}>",
+                              "keys": _diag_keys(item)})
+                continue
+            info = {"type": t, "keys": _diag_keys(item)}
+            sub = item.get(ITEM_KEY.get(t, "")) or {}
+            if isinstance(sub, dict) and sub:
+                info["sub_keys"] = _diag_keys(sub)
+                media = sub.get("media") or {}
+                if isinstance(media, dict) and media:
+                    info["media_keys"] = _diag_keys(media)
+                    info["has_aes_key"] = bool(
+                        media.get("aes_key") or sub.get("aeskey"))
+                    info["has_download_url"] = bool(
+                        media.get("full_url")
+                        or media.get("encrypt_query_param"))
+                    enc = media.get("encrypt_type")
+                    if enc is not None:
+                        info["encrypt_type"] = (
+                            enc if isinstance(enc, int)
+                            and not isinstance(enc, bool)
+                            else f"<{type(enc).__name__}>")
+                if t == 4:
+                    fname = sub.get("file_name")
+                    fname = fname if isinstance(fname, str) else ""
+                    cand = (fname.rsplit(".", 1)[-1].lower()
+                            if "." in fname else "")
+                    info["file_ext"] = (cand if cand.isalnum()
+                                        and len(cand) <= 8 else "other")
+                    info["file_len_present"] = "len" in sub
+                    info["file_md5_present"] = "md5" in sub
+            items.append(info)
+        mt = m.get("message_type")
+        _diag_write({
+            "ts": int(time.time()), "event": "inbound",
+            "message_type": (mt if isinstance(mt, int)
+                             and not isinstance(mt, bool)
+                             else f"<{type(mt).__name__}>"),
+            "msg_keys": _diag_keys(m),
+            "item_count": len(raw_items), "items": items})
+    except Exception as e:
+        _diag_write({"ts": int(time.time()),
+                     "event": "inbound_diag_failed",
+                     "err_type": type(e).__name__})
 
 
 MEDIA_DIR = os.path.join(BRIDGE, "media")
@@ -323,14 +481,19 @@ def _aes_ecb_decrypt(ciphertext: bytes, key: bytes) -> bytes:
 
 
 def _parse_aes_key(aes_key_b64: str) -> bytes:
-    raw = base64.b64decode(aes_key_b64)
+    """Strict key parsing: base64 with validation (garbage characters
+    are an error, not silently dropped), then either 16 raw bytes or
+    a 32-char all-hex string decoding to exactly 16 bytes. Anything
+    else is a permanent failure -- retrying cannot fix the key."""
+    if not isinstance(aes_key_b64, str):
+        raise ValueError("aes_key is not a string")
+    raw = base64.b64decode(aes_key_b64.strip(), validate=True)
     if len(raw) == 16:
         return raw
     if len(raw) == 32:
-        try:
-            return bytes.fromhex(raw.decode("ascii"))
-        except ValueError:
-            pass
+        text = raw.decode("ascii")  # UnicodeDecodeError is a ValueError
+        if re.fullmatch(r"[0-9a-fA-F]{32}", text):
+            return bytes.fromhex(text)
     raise ValueError(f"bad aes_key length: {len(raw)}")
 
 
@@ -356,6 +519,13 @@ def _http_get_range(url, start=0, timeout=60, end=None):
                 total = int(cr.rsplit("/", 1)[1])
             except ValueError:
                 pass
+            # The response must start where we asked: splicing a chunk
+            # that actually begins elsewhere silently corrupts the
+            # ciphertext (ECB padding may still pass). A mismatched
+            # start is a failed attempt, retried by the caller.
+            m = re.match(r"bytes\s+(\d+)-(\d+)/", cr.strip())
+            if status == 206 and (not m or int(m.group(1)) != start):
+                return status, b"", total, False
         if total is None:
             cl = r.headers.get("Content-Length")
             if cl:
@@ -375,8 +545,9 @@ def _http_get_range(url, start=0, timeout=60, end=None):
             expected = end - start + 1
         elif total is not None:
             expected = total - start if status == 206 else total
-        data, complete = _read_capped(r, MEDIA_MAX_BYTES - start,
-                                      expected=expected)
+        data, complete = _read_capped(
+            r, MEDIA_MAX_BYTES - start, expected=expected,
+            deadline=time.monotonic() + 300)
         return status, data, total, complete
 
 
@@ -404,7 +575,8 @@ def _download_ciphertext_parallel(url, total, item_type):
                 _diag_media(item_type, "chunk attempt failed",
                             start=st, attempt=attempt,
                             err_type=type(e).__name__)
-                time.sleep(min(2 * (attempt + 1), 8))
+                if attempt < 5:  # no pointless sleep after the last try
+                    time.sleep(min(2 * (attempt + 1), 8))
                 continue
             if status == 206 and chunk:
                 buf += chunk[:want - len(buf)]
@@ -414,7 +586,8 @@ def _download_ciphertext_parallel(url, total, item_type):
                 _diag_media(item_type, "chunk attempt failed",
                             start=st, attempt=attempt, status=status,
                             got=len(buf) + len(chunk), want=want)
-            time.sleep(min(2 * (attempt + 1), 8))
+            if attempt < 5:
+                time.sleep(min(2 * (attempt + 1), 8))
         return st, None
 
     parts = {}
@@ -439,15 +612,34 @@ def download_media_item(item: dict, item_type: int):
     channel, and any extra line printed there corrupts the whole batch for
     callers (hook jq / daemon json.loads) — regression-tested."""
     key = ITEM_KEY.get(item_type)
-    if not key:
+    if not key or not isinstance(item, dict):
         return None
     sub = item.get(key) or {}
+    if not isinstance(sub, dict):
+        _diag_media(item_type, "bad item shape")
+        return None
     media = sub.get("media") or {}
+    if not isinstance(media, dict):
+        _diag_media(item_type, "bad media shape")
+        return None
+    enc_type = media.get("encrypt_type")
+    if enc_type is not None and enc_type != 1:
+        # Only ECB (encrypt_type=1) is implemented; blindly decrypting
+        # another scheme would save garbage or retry forever.
+        _diag_media(item_type, "unsupported encrypt_type",
+                    encrypt_type=(enc_type if isinstance(enc_type, int)
+                                  and not isinstance(enc_type, bool)
+                                  else type(enc_type).__name__))
+        return None
     aes_key_b64 = media.get("aes_key")
     if not aes_key_b64:
         aes_hex = sub.get("aeskey")
         if aes_hex:
-            aes_key_b64 = base64.b64encode(bytes.fromhex(aes_hex)).decode("ascii")
+            if not (isinstance(aes_hex, str)
+                    and re.fullmatch(r"[0-9a-fA-F]{32}", aes_hex.strip())):
+                raise ValueError("bad aeskey hex")
+            aes_key_b64 = base64.b64encode(
+                bytes.fromhex(aes_hex.strip())).decode("ascii")
     if not aes_key_b64:
         print(f"MEDIA_ERROR:no aes_key", file=sys.stderr, flush=True)
         _diag_media(item_type, "no aes_key")
@@ -503,7 +695,8 @@ def download_media_item(item: dict, item_type: int):
             status, chunk, total, complete = _http_get_range(url, start=len(ciphertext), timeout=60)
         except Exception as e:
             last_err = f"{type(e).__name__}:{str(e)[:100]}"
-            time.sleep(2 * (attempt + 1))
+            if attempt < 7:  # no sleep after the final attempt
+                time.sleep(2 * (attempt + 1))
             continue
         if total is not None and total > MEDIA_MAX_BYTES:
             # M3: the send side refuses above MEDIA_MAX_BYTES; the
@@ -530,7 +723,8 @@ def download_media_item(item: dict, item_type: int):
             break
         if complete and ciphertext:
             break  # 无长度信息但一次读完，视为完成
-        time.sleep(2 * (attempt + 1))
+        if attempt < 7:
+            time.sleep(2 * (attempt + 1))
     if total is not None and len(ciphertext) < total:
         print(f"MEDIA_ERROR:incomplete after retries {len(ciphertext)}/{total} last={last_err}", file=sys.stderr, flush=True)
         _diag_media(item_type, "incomplete", got=len(ciphertext),
@@ -553,15 +747,31 @@ def download_media_item(item: dict, item_type: int):
         # anything with path separators or odd characters land as .bin.
         # The original file_name is still reported to the worker, so no
         # information is lost.
-        fname = sub.get("file_name") or ""
+        fname = sub.get("file_name")
+        fname = fname if isinstance(fname, str) else ""
         cand = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
         if cand in _SAFE_FILE_EXTS:
             ext = cand
     os.makedirs(MEDIA_DIR, exist_ok=True)
-    path = os.path.join(MEDIA_DIR, f"{int(time.time())}_{random.randint(0, 0xFFFFFF):06x}.{ext}")
-    with open(path, "wb") as f:
-        f.write(plaintext)
-    os.chmod(path, 0o600)
+    # O_EXCL with a fresh name on collision: never overwrite an older
+    # download and never follow a pre-planted symlink out of MEDIA_DIR.
+    for _ in range(10):
+        path = os.path.join(
+            MEDIA_DIR,
+            f"{int(time.time())}_{secrets.token_hex(6)}.{ext}")
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise OSError("could not allocate a media file name")
+    try:
+        view = memoryview(plaintext)
+        while view:
+            view = view[os.write(fd, view):]
+    finally:
+        os.close(fd)
     _diag_media(item_type, "download_ok", bytes=len(plaintext), ext=ext)
     return path
 
@@ -581,6 +791,8 @@ def download_media_item(item: dict, item_type: int):
 DOWNLOAD_RETRY_MAX = 99
 DOWNLOAD_NOTIFY_AFTER = 3
 DOWNLOAD_TASK_STALE_SECS = 240  # active task with no heartbeat: respawn
+DOWNLOAD_AWAITING_TTL = 7 * 86400  # unanswered continue? expires
+DOWNLOAD_TERMINAL_KEEP = 7 * 86400  # done/cancelled task files kept
 
 _DL_STOP_PHRASES = {"停止重试", "取消重试", "停止下载", "别重试了", "不要重试了"}
 _DL_CONTINUE_PHRASES = {"继续重试", "再重试", "继续下载", "再试试", "继续"}
@@ -618,15 +830,46 @@ def _dl_lock(task_id):
 
 
 def _dl_load(task_id):
+    """Shape-validated task load: a wrong-shaped task reads as corrupt
+    (None) instead of crashing the worker/respawn loop repeatedly.
+    Terminal tasks may have their item/context scrubbed (see
+    _dl_scrub_terminal), so item is only required while live."""
     path = _dl_task_path(task_id)
     if not path:
         return None
     try:
         with open(path) as f:
             task = json.load(f)
-        return task if isinstance(task, dict) else None
     except (OSError, ValueError):
         return None
+    if not isinstance(task, dict):
+        return None
+    if task.get("status") not in ("active", "awaiting_decision",
+                                  "done", "cancelled"):
+        return None
+    if task.get("item_type") not in (2, 3, 4, 5):
+        return None
+    if not isinstance(task.get("owner_id"), str) or not task["owner_id"]:
+        return None
+    if task["status"] in ("active", "awaiting_decision") \
+            and not isinstance(task.get("item"), dict):
+        return None
+    for field in ("round", "round_attempts", "attempts_total",
+                  "created_at", "updated_at"):
+        v = task.get(field)
+        if v is not None and (isinstance(v, bool)
+                              or not isinstance(v, int) or v < 0):
+            return None
+    task.setdefault("task_id", task_id)
+    return task
+
+
+def _dl_scrub_terminal(task):
+    """Drop credential-bearing fields once a task is done/cancelled:
+    the raw item holds the aes_key/CDN URL and must not sit on disk
+    for the whole retention window."""
+    task.pop("item", None)
+    task.pop("context_token", None)
 
 
 def _dl_save(task):
@@ -634,8 +877,8 @@ def _dl_save(task):
     os.makedirs(_dl_tasks_dir(), mode=0o700, exist_ok=True)
     os.chmod(_dl_tasks_dir(), 0o700)
     task["updated_at"] = int(time.time())
-    tmp = f"{path}.tmp.{os.getpid()}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = f"{path}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         os.write(fd, json.dumps(task, ensure_ascii=False).encode("utf-8"))
     finally:
@@ -666,13 +909,33 @@ def _dl_display_name(task):
 
 
 def _dl_item_retryable(item, item_type):
-    """False for permanently-undownloadable items (no key / no URL):
-    retrying those 99 times would only spam the owner."""
-    sub = item.get(ITEM_KEY.get(item_type, "")) or {}
-    media = sub.get("media") or {}
-    has_key = bool(media.get("aes_key") or sub.get("aeskey"))
-    has_url = bool(media.get("full_url") or media.get("encrypt_query_param"))
-    return has_key and has_url
+    """False for permanently-undownloadable items (no key / no URL /
+    unparseable key / unsupported encrypt_type / bad shapes):
+    retrying those 99 times would only spam the owner. Never raises."""
+    try:
+        if not isinstance(item, dict):
+            return False
+        sub = item.get(ITEM_KEY.get(item_type, "")) or {}
+        if not isinstance(sub, dict):
+            return False
+        media = sub.get("media") or {}
+        if not isinstance(media, dict):
+            return False
+        if media.get("encrypt_type") not in (None, 1):
+            return False
+        has_url = bool(media.get("full_url")
+                       or media.get("encrypt_query_param"))
+        if not has_url:
+            return False
+        if media.get("aes_key"):
+            _parse_aes_key(media["aes_key"])  # raises if permanent-bad
+            return True
+        aes_hex = sub.get("aeskey")
+        return bool(isinstance(aes_hex, str)
+                    and re.fullmatch(r"[0-9a-fA-F]{32}",
+                                     aes_hex.strip()))
+    except Exception:
+        return False
 
 
 def _spawn_download_worker(task_id):
@@ -686,15 +949,21 @@ def _spawn_download_worker(task_id):
         stderr=subprocess.DEVNULL, start_new_session=True, env=env)
 
 
-def _dl_start_or_reuse(item, item_type, owner_id, message_id, context_token):
+def _dl_start_or_reuse(item, item_type, owner_id, message_id,
+                       context_token, item_index=0):
     """Persist a retry task after poll's first failed attempt and spawn
-    the background worker. Deterministic task_id per message, so a
-    re-polled batch (crash before commit) reuses the task instead of
-    duplicating downloads/notifications. Returns the task dict."""
+    the background worker. Deterministic task_id per message + item
+    index, so a re-polled batch (crash before commit) reuses the task
+    instead of duplicating downloads/notifications, while two media
+    items in one message still get distinct tasks. Returns the task."""
     sub = item.get(ITEM_KEY.get(item_type, "")) or {}
+    if not isinstance(sub, dict):
+        sub = {}
     file_name = sub.get("file_name", "") if item_type == 4 else ""
+    if not isinstance(file_name, str):
+        file_name = ""
     if message_id is not None:
-        seed = f"{message_id}:{item_type}:{file_name}"
+        seed = f"{message_id}:{item_type}:{item_index}:{file_name}"
         task_id = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
     else:
         task_id = f"dl{int(time.time())}{random.randint(0, 0xFFFFFF):06x}"
@@ -723,12 +992,14 @@ def _dl_start_or_reuse(item, item_type, owner_id, message_id, context_token):
 def _dl_notify(task, text, key):
     """Proactive owner notice via the normal send path (recipient
     validation + idempotency key). Stdout captured: callers may be
-    inside poll's JSON channel. Best-effort, never raises."""
+    inside poll's JSON channel. Returns True only on confirmed send,
+    so callers mark 'notified' after success and retry otherwise
+    (the idempotency key prevents a duplicate if it did land)."""
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            cmd_proactive(task["owner_id"], text, key=key)
+            return cmd_proactive(task["owner_id"], text, key=key) == 0
     except Exception:
-        pass
+        return False
 
 
 def _download_backoff(failed_round_attempts):
@@ -769,6 +1040,15 @@ def _dl_append_done(task, media_path):
                  f"（共尝试 {task.get('attempts_total')} 次），"
                  f"请查看并处理这个文件，并告诉用户已收到]"),
     }
+    # Backfill the quote cache so quoting the late file resolves to
+    # its path, not just a descriptor.
+    original_id = task.get("message_id")
+    if original_id is not None:
+        _quote_cache_upsert({str(original_id): {
+            "text": _dl_display_name(task),
+            "kind": ITEM_TYPE_NAMES.get(task.get("item_type"), "file"),
+            "from": "user", "at": int(time.time()),
+            "media_path": media_path}})
     with _dl_lock("done-queue"):
         entries = []
         try:
@@ -776,13 +1056,25 @@ def _dl_append_done(task, media_path):
                 loaded = json.load(f)
             if isinstance(loaded, list):
                 entries = loaded
+            else:
+                raise ValueError("done queue is not a list")
+        except FileNotFoundError:
+            entries = []
         except (OSError, ValueError):
+            # Preserve a corrupt queue for inspection instead of
+            # silently overwriting the entries it may still hold
+            # (same philosophy as the merge side).
+            try:
+                os.rename(_dl_done_file(),
+                          f"{_dl_done_file()}.corrupt-{int(time.time())}")
+            except OSError:
+                pass
             entries = []
         if not any(e.get("message_id") == entry["message_id"]
                    for e in entries if isinstance(e, dict)):
             entries.append(entry)
-        tmp = f"{_dl_done_file()}.tmp.{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        tmp = f"{_dl_done_file()}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             os.write(fd, json.dumps(entries, ensure_ascii=False).encode("utf-8"))
         finally:
@@ -802,6 +1094,20 @@ def cmd_download_worker(task_id, sleep_fn=None, attempt_fn=None):
     chunk/sequential retries are not interrupted byte-wise)."""
     sleep_fn = sleep_fn or time.sleep
     attempt_fn = attempt_fn or download_media_item
+    # Single-instance per task: a stale-heartbeat respawn during a
+    # long attempt must not run a second worker in parallel (double
+    # budget burn). flock releases on process death, so crash
+    # recovery is unaffected; the loser exits quietly.
+    os.makedirs(_dl_tasks_dir(), mode=0o700, exist_ok=True)
+    with _best_effort_file_lock(
+            os.path.join(_dl_tasks_dir(), f"{task_id}.worker.lock")
+    ) as locked:
+        if fcntl is not None and not locked:
+            return 0
+        return _download_worker_loop(task_id, sleep_fn, attempt_fn)
+
+
+def _download_worker_loop(task_id, sleep_fn, attempt_fn):
     task = _dl_load(task_id)
     if not task or task.get("status") != "active":
         return 0
@@ -812,6 +1118,7 @@ def cmd_download_worker(task_id, sleep_fn=None, attempt_fn=None):
                 return 0
             if task.get("stop_requested"):
                 task["status"] = "cancelled"
+                _dl_scrub_terminal(task)
                 _dl_save(task)
                 _diag_media(task["item_type"], "retry cancelled",
                             attempts=task.get("attempts_total"))
@@ -831,24 +1138,28 @@ def cmd_download_worker(task_id, sleep_fn=None, attempt_fn=None):
             if path:
                 task["status"] = "done"
                 task["media_path"] = path
-                _dl_save(task)
                 _dl_append_done(task, path)
+                _dl_scrub_terminal(task)
+                _dl_save(task)
                 _diag_media(task["item_type"], "retry download_ok",
                             attempts=task["attempts_total"])
                 return 0
             if task.get("stop_requested"):
                 task["status"] = "cancelled"
+                _dl_scrub_terminal(task)
                 _dl_save(task)
                 _diag_media(task["item_type"], "retry cancelled",
                             attempts=task["attempts_total"])
                 return 0
             if task["round_attempts"] >= DOWNLOAD_RETRY_MAX:
                 task["status"] = "awaiting_decision"
+                task["exhausted_notified"] = False
                 _dl_save(task)
                 notify = ("exhausted", task)
-            elif task["round_attempts"] == DOWNLOAD_NOTIFY_AFTER \
+            elif task["round_attempts"] >= DOWNLOAD_NOTIFY_AFTER \
                     and not task.get("notified_third"):
-                task["notified_third"] = True
+                # Mark notified only after a confirmed send (below);
+                # a failed notice retries on the next attempt.
                 _dl_save(task)
                 notify = ("third", task)
             else:
@@ -858,34 +1169,68 @@ def cmd_download_worker(task_id, sleep_fn=None, attempt_fn=None):
             kind, t = notify
             name = _dl_display_name(t)
             if kind == "third":
-                _dl_notify(t, f"文件「{name}」下载失败了，正在自动重试"
+                sent = _dl_notify(t, f"文件「{name}」下载失败了，正在自动重试"
                               f"（最多 {DOWNLOAD_RETRY_MAX} 次）。"
                               f"不想等的话回复「停止重试」即可，"
                               f"下载成功后我会告诉你。",
                            key=f"dlretry-{task_id}-third")
+                if sent:
+                    with _dl_lock(task_id):
+                        cur = _dl_load(task_id)
+                        if cur:
+                            cur["notified_third"] = True
+                            _dl_save(cur)
             else:
-                _dl_notify(t, f"文件「{name}」已经重试 {DOWNLOAD_RETRY_MAX} 次"
+                sent = _dl_notify(t, f"文件「{name}」已经重试 {DOWNLOAD_RETRY_MAX} 次"
                               f"还是没下载下来。要我再继续重试 "
                               f"{DOWNLOAD_RETRY_MAX} 次吗？回复「继续重试」"
                               f"我就接着试，回复「不用了」就放弃。",
                            key=f"dlretry-{task_id}-exhausted-r{t.get('round')}")
+                if sent:
+                    with _dl_lock(task_id):
+                        cur = _dl_load(task_id)
+                        if cur:
+                            cur["exhausted_notified"] = True
+                            _dl_save(cur)
                 return 0
         if _dl_sleep(task_id, _download_backoff(failed), sleep_fn):
             with _dl_lock(task_id):
                 task = _dl_load(task_id)
                 if task and task.get("status") == "active":
                     task["status"] = "cancelled"
+                    _dl_scrub_terminal(task)
                     _dl_save(task)
                     _diag_media(task["item_type"], "retry cancelled",
                                 attempts=task.get("attempts_total"))
             return 0
 
 
+def _dl_expire_awaiting(task, now=None):
+    """Cancel an awaiting task past its TTL. Caller holds the task
+    lock and has reloaded it. Returns True when expired."""
+    now = int(time.time()) if now is None else now
+    if task.get("status") != "awaiting_decision":
+        return False
+    since = task.get("updated_at") or task.get("created_at") or 0
+    if now - since <= DOWNLOAD_AWAITING_TTL:
+        return False
+    task["status"] = "cancelled"
+    task["stop_requested"] = True
+    _dl_scrub_terminal(task)
+    _dl_save(task)
+    _diag_media(task["item_type"], "retry awaiting expired",
+                attempts=task.get("attempts_total"))
+    return True
+
+
 def _dl_handle_owner_command(text, owner_id):
     """Code-layer recognition of retry commands in owner text messages.
     Only exact short phrases, and only while a matching task exists, so
-    ordinary chat is never hijacked. Returns {"action", "task_ids"}
-    or None. The entry is still queued; the worker confirms in chat."""
+    ordinary chat is never hijacked. Stop/decline phrases act on BOTH
+    active and awaiting tasks (the owner means 'all of it stops');
+    continue acts only on unexpired awaiting tasks. Returns
+    {"action", "task_ids"} or None. The entry is still queued; the
+    worker confirms in chat."""
     phrase = re.sub(r"[\s。！!，,、~～]+$", "", str(text or "").strip())
     if phrase not in _DL_STOP_PHRASES | _DL_CONTINUE_PHRASES | _DL_DECLINE_PHRASES:
         return None
@@ -899,10 +1244,13 @@ def _dl_handle_owner_command(text, owner_id):
                 cur = _dl_load(t["task_id"])
                 if not cur or cur.get("status") != "awaiting_decision":
                     continue
+                if _dl_expire_awaiting(cur):
+                    continue
                 cur["status"] = "active"
                 cur["round"] = int(cur.get("round") or 1) + 1
                 cur["round_attempts"] = 0
                 cur["stop_requested"] = False
+                cur["exhausted_notified"] = False
                 # notified_third stays True: later rounds send no
                 # 3rd-attempt notice, per the owner's instruction.
                 _dl_save(cur)
@@ -913,7 +1261,7 @@ def _dl_handle_owner_command(text, owner_id):
             except Exception:
                 pass
         return {"action": "continue", "task_ids": ids} if ids else None
-    if phrase in _DL_STOP_PHRASES and active:
+    if phrase in _DL_STOP_PHRASES | _DL_DECLINE_PHRASES and (active or awaiting):
         ids = []
         for t in active:
             with _dl_lock(t["task_id"]):
@@ -922,43 +1270,90 @@ def _dl_handle_owner_command(text, owner_id):
                     cur["stop_requested"] = True
                     _dl_save(cur)
                     ids.append(cur["task_id"])
-        return {"action": "stop", "task_ids": ids} if ids else None
-    if (phrase in _DL_STOP_PHRASES or phrase in _DL_DECLINE_PHRASES) and awaiting:
-        ids = []
         for t in awaiting:
             with _dl_lock(t["task_id"]):
                 cur = _dl_load(t["task_id"])
                 if cur and cur.get("status") == "awaiting_decision":
                     cur["status"] = "cancelled"
                     cur["stop_requested"] = True
+                    _dl_scrub_terminal(cur)
                     _dl_save(cur)
                     ids.append(cur["task_id"])
                     _diag_media(cur["item_type"], "retry declined",
                                 attempts=cur.get("attempts_total"))
-        return {"action": "decline", "task_ids": ids} if ids else None
+        action = "stop" if phrase in _DL_STOP_PHRASES else "decline"
+        return {"action": action, "task_ids": ids} if ids else None
     return None
 
 
 def _dl_respawn_stale():
-    """Respawn workers for active tasks whose heartbeat went stale
-    (worker crash / machine restart). Called from poll; best-effort."""
+    """Housekeeping from poll (best-effort, per-task isolated):
+    respawn workers for stale active tasks, expire unanswered
+    awaiting tasks, re-send a failed exhausted notice, and delete
+    terminal task files past retention. One bad task never blocks
+    the rest."""
     now = int(time.time())
     for t in _dl_list_tasks():
-        if t.get("status") != "active":
-            continue
-        if now - int(t.get("updated_at") or 0) < DOWNLOAD_TASK_STALE_SECS:
-            continue
-        with _dl_lock(t["task_id"]):
-            cur = _dl_load(t["task_id"])
-            if not cur or cur.get("status") != "active":
-                continue
-            if now - int(cur.get("updated_at") or 0) < DOWNLOAD_TASK_STALE_SECS:
-                continue
-            _dl_save(cur)  # claim: prevents respawn storms
         try:
-            _spawn_download_worker(t["task_id"])
+            status = t.get("status")
+            updated = t.get("updated_at") or t.get("created_at") or 0
+            if status in ("done", "cancelled"):
+                if now - updated > DOWNLOAD_TERMINAL_KEEP:
+                    path = _dl_task_path(t["task_id"])
+                    if path:
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+                continue
+            if status == "awaiting_decision":
+                with _dl_lock(t["task_id"]):
+                    cur = _dl_load(t["task_id"])
+                    if not cur or cur.get("status") != "awaiting_decision":
+                        continue
+                    if _dl_expire_awaiting(cur, now):
+                        continue
+                    if cur.get("exhausted_notified") is False \
+                            and now - (cur.get("updated_at") or 0) \
+                            >= DOWNLOAD_TASK_STALE_SECS:
+                        _dl_save(cur)  # claim: one re-notice per window
+                        retry = cur
+                    else:
+                        retry = None
+                if retry is not None:
+                    name = _dl_display_name(retry)
+                    if _dl_notify(
+                            retry,
+                            f"文件「{name}」已经重试 {DOWNLOAD_RETRY_MAX} 次"
+                            f"还是没下载下来。要我再继续重试 "
+                            f"{DOWNLOAD_RETRY_MAX} 次吗？回复「继续重试」"
+                            f"我就接着试，回复「不用了」就放弃。",
+                            key=(f"dlretry-{retry['task_id']}"
+                                 f"-exhausted-r{retry.get('round')}")):
+                        with _dl_lock(retry["task_id"]):
+                            cur = _dl_load(retry["task_id"])
+                            if cur:
+                                cur["exhausted_notified"] = True
+                                _dl_save(cur)
+                continue
+            if status != "active":
+                continue
+            if now - updated < DOWNLOAD_TASK_STALE_SECS:
+                continue
+            with _dl_lock(t["task_id"]):
+                cur = _dl_load(t["task_id"])
+                if not cur or cur.get("status") != "active":
+                    continue
+                if now - (cur.get("updated_at") or 0) \
+                        < DOWNLOAD_TASK_STALE_SECS:
+                    continue
+                _dl_save(cur)  # claim: prevents respawn storms
+            try:
+                _spawn_download_worker(t["task_id"])
+            except Exception:
+                pass
         except Exception:
-            pass
+            continue
 
 
 def cmd_download_done_merge(pending_path):
@@ -1427,6 +1822,43 @@ def _compare_versions(a, b):
     return (pa > pb) - (pa < pb)
 
 
+_GITHUB_HOSTS = {"api.github.com", "github.com",
+                 "raw.githubusercontent.com"}
+
+
+def _validate_github_url(url):
+    from urllib.parse import urlsplit
+    try:
+        parsed = urlsplit(str(url))
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except (TypeError, ValueError):
+        raise ValueError("invalid GitHub URL")
+    if (parsed.scheme.lower() != "https" or host not in _GITHUB_HOSTS
+            or parsed.username is not None
+            or parsed.password is not None or port not in (None, 443)):
+        raise ValueError("refusing non-GitHub URL")
+    return str(url)
+
+
+class _GitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Update/version downloads are code or code metadata: redirects
+    may only stay on GitHub hosts, never wander to a third party."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_github_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers,
+                                        newurl)
+
+
+def _github_urlopen(request, timeout):
+    url = (request.full_url
+           if isinstance(request, urllib.request.Request) else request)
+    _validate_github_url(url)
+    opener = urllib.request.build_opener(_GitHubRedirectHandler())
+    return opener.open(request, timeout=timeout)
+
+
 def _fetch_latest_release():
     """Return the latest release dict (tag_name, name, body, html_url)
     from this project's own repo, {} when the repo has no release
@@ -1436,8 +1868,10 @@ def _fetch_latest_release():
         req = urllib.request.Request(
             VERSION_CHECK_URL,
             headers={"User-Agent": "wechat-ilink-muse-bridge"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data, complete = _read_capped(resp, GITHUB_MAX_BYTES)
+        with _github_urlopen(req, timeout=15) as resp:
+            data, complete = _read_capped(
+                resp, GITHUB_MAX_BYTES,
+                deadline=time.monotonic() + 60)
             if not complete:
                 return None
             parsed = json.loads(data.decode())
@@ -1481,30 +1915,70 @@ def _load_version_notify():
     try:
         with open(VERSION_NOTIFY_FILE) as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+    if not isinstance(data, dict):
+        return {}
+    subscribed = data.get("subscribed")
+    data["subscribed"] = ([o for o in subscribed if isinstance(o, str)]
+                          if isinstance(subscribed, list) else [])
+    notified = data.get("notified")
+    data["notified"] = ({k: v for k, v in notified.items()
+                         if isinstance(k, str) and isinstance(v, str)}
+                        if isinstance(notified, dict) else {})
+    return data
 
 
-def _atomic_write(path, writer, mode=0o600):
+def _atomic_write(path, writer, mode=0o600, fsync=False):
     """Atomically replace path with writer(f) output.
 
-    The tmp name carries pid + thread id: two writers used to share
-    one fixed "<target>.tmp" name, so one's half-written tmp could be
-    renamed over the other's finished write, or vanish under it and
-    break os.replace with FileNotFoundError. Pid alone is not enough
-    — threads of one process share a pid and still collide (caught by
-    the concurrent-write regression test). With a unique tmp name
-    each replace is still atomic, and the worst case degrades to
+    The tmp file is created O_EXCL with a random suffix at its final
+    mode (0600 by default) BEFORE any content lands: a predictable
+    name + open("w") followed pre-planted symlinks, sat at umask
+    permissions during the write, and left secret-bearing residue
+    when the writer raised. On any failure the tmp is unlinked.
+    Each replace is atomic; concurrent writers degrade to
     last-writer-wins (acceptable for these state files) instead of a
-    torn or missing file. mode=None skips chmod (for files that
-    deliberately keep the default mode)."""
-    tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
-    with open(tmp, "w") as f:
-        writer(f)
-    if mode is not None:
-        os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    torn or missing file. mode=None creates at 0644 (watchdog state,
+    deliberately default-mode). fsync=True (ledger intent, session,
+    owner) also fsyncs file + directory so a power loss cannot roll
+    the rename back; high-frequency state skips it."""
+    create_mode = 0o644 if mode is None else mode
+    fd = None
+    tmp = None
+    for _ in range(10):
+        tmp = f"{path}.tmp-{os.getpid()}-{secrets.token_hex(6)}"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         create_mode)
+            break
+        except FileExistsError:
+            continue
+    if fd is None:
+        raise OSError(f"could not allocate tmp file for {path}")
+    try:
+        with os.fdopen(fd, "w") as f:
+            writer(f)
+            f.flush()
+            if fsync:
+                os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        tmp = None
+        if fsync:
+            dir_fd = os.open(os.path.dirname(os.path.abspath(path)),
+                             os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _json_file_readable(path):
@@ -1529,10 +2003,14 @@ def _json_file_readable(path):
 
 
 def _save_version_notify(state):
+    """True when persisted. Callers that report success to the owner
+    must check this: a swallowed write failure used to print
+    SUBSCRIBED for a subscription that never landed."""
     try:
         _atomic_write(VERSION_NOTIFY_FILE, lambda f: json.dump(state, f))
+        return True
     except Exception:
-        pass
+        return False
 
 
 SUBSCRIBE_ASK_FILE = os.path.join(BRIDGE, "subscribe_ask.json")
@@ -1551,11 +2029,49 @@ def _write_subscribe_ask(owner_id):
         pass
 
 
-def _clear_subscribe_ask():
+def _clear_subscribe_ask(owner_id=None):
+    """Clear the ask marker; with owner_id, only when the marker is
+    that owner's (one owner's decision must not close another's
+    window)."""
     try:
+        if owner_id is not None:
+            with open(SUBSCRIBE_ASK_FILE) as f:
+                marker = json.load(f)
+            if not isinstance(marker, dict) \
+                    or marker.get("owner_id") != owner_id:
+                return
         os.remove(SUBSCRIBE_ASK_FILE)
-    except OSError:
+    except (OSError, ValueError):
         pass
+
+
+def cmd_subscribe_ask_status(owner_id):
+    """Code-checked subscribe-question window: ASK_OPEN only when the
+    marker exists, names this owner, and asked_at is a sane epoch
+    inside the TTL. ASK_STALE (and the marker is cleared) when it is
+    expired/future/malformed; ASK_NONE when absent or another
+    owner's. The worker runs this instead of eyeballing the file."""
+    try:
+        with open(SUBSCRIBE_ASK_FILE) as f:
+            marker = json.load(f)
+    except FileNotFoundError:
+        print("ASK_NONE")
+        return 0
+    except (OSError, ValueError):
+        print("ASK_STALE")
+        _clear_subscribe_ask()
+        return 0
+    if not isinstance(marker, dict) or marker.get("owner_id") != owner_id:
+        print("ASK_NONE")
+        return 0
+    asked = marker.get("asked_at")
+    now = int(time.time())
+    if not _valid_epoch(asked, now) or now - asked > SUBSCRIBE_ASK_TTL:
+        print("ASK_STALE")
+        _clear_subscribe_ask(owner_id)
+        return 0
+    print("ASK_OPEN")
+    return 0
 
 
 def cmd_subscribe(owner_id):
@@ -1569,20 +2085,27 @@ def cmd_subscribe(owner_id):
     if owner_id not in subscribed:
         subscribed.append(owner_id)
     state["subscribed"] = subscribed
-    _save_version_notify(state)
-    _clear_subscribe_ask()
+    if not _save_version_notify(state):
+        print("SUBSCRIBE_SAVE_FAILED")
+        return 1
+    _clear_subscribe_ask(owner_id)
     print(f"SUBSCRIBED:{owner_id}")
     return 0
 
 
 def cmd_unsubscribe(owner_id):
-    """Opt an owner out of release reminders. Idempotent, and clears
-    any pending subscribe question."""
+    """Opt an owner out of release reminders. Same owner validation
+    as subscribe; idempotent; clears that owner's ask marker."""
+    if _validate_recipient(owner_id):
+        print("RECIPIENT_NOT_OWNER: refusing unsubscribe")
+        return 1
     state = _load_version_notify()
     state["subscribed"] = [o for o in (state.get("subscribed") or [])
                            if o != owner_id]
-    _save_version_notify(state)
-    _clear_subscribe_ask()
+    if not _save_version_notify(state):
+        print("SUBSCRIBE_SAVE_FAILED")
+        return 1
+    _clear_subscribe_ask(owner_id)
     print(f"UNSUBSCRIBED:{owner_id}")
     return 0
 
@@ -1761,8 +2284,10 @@ def _github_get_json(url):
     try:
         req = urllib.request.Request(
             url, headers={"User-Agent": "wechat-ilink-muse-bridge"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data, complete = _read_capped(resp, GITHUB_MAX_BYTES)
+        with _github_urlopen(req, timeout=30) as resp:
+            data, complete = _read_capped(
+                resp, GITHUB_MAX_BYTES,
+                deadline=time.monotonic() + 60)
             if not complete:
                 return None
             return json.loads(data.decode())
@@ -1775,8 +2300,10 @@ def _github_get_text(url):
     try:
         req = urllib.request.Request(
             url, headers={"User-Agent": "wechat-ilink-muse-bridge"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data, complete = _read_capped(resp, GITHUB_MAX_BYTES)
+        with _github_urlopen(req, timeout=30) as resp:
+            data, complete = _read_capped(
+                resp, GITHUB_MAX_BYTES,
+                deadline=time.monotonic() + 60)
             if not complete:
                 return None
             return data.decode("utf-8")
@@ -1913,8 +2440,10 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     if isinstance(compare, dict) and isinstance(compare.get("files"), list):
         compare_ok = True
         for f in compare["files"]:
+            if not isinstance(f, dict):
+                continue
             name = f.get("filename")
-            if name:
+            if isinstance(name, str) and name:
                 changed.add(name)
     # Phase 1: download + verify everything.
     plan = []  # (kind, target_path, content)
@@ -2011,13 +2540,16 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
                 backup = target + f".bak-{head}"
                 _copy_file(target, backup)
             backed.append((target, backup))
-            tmp = target + f".tmp-update-{os.getpid()}"
+            tmp = target + f".tmp-update-{os.getpid()}-{secrets.token_hex(4)}"
             try:
                 mode = os.stat(target).st_mode & 0o777
             except OSError:
                 mode = 0o644
-            with open(tmp, "w") as f:
-                f.write(content)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            try:
+                os.write(fd, content.encode("utf-8"))
+            finally:
+                os.close(fd)
             os.chmod(tmp, mode)
             os.replace(tmp, target)
         with open(script_path) as f:
@@ -2034,7 +2566,9 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
         for target, backup in backed:
             try:
                 if backup:
-                    os.replace(backup, target)
+                    # Copy, not replace: the backup must survive the
+                    # rollback for inspection / a second attempt.
+                    _copy_file(backup, target)
                 else:
                     os.remove(target)
             except OSError:
@@ -2059,25 +2593,81 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     return 0
 
 
+def _load_contacts_checked():
+    """(contacts, bad_count): shape-validated contacts. Entries must
+    be dicts; context_token/typing_ticket strings; *_at sane epochs.
+    Bad entries/fields are dropped and counted, never raise -- a
+    hand-edited contacts.json must not wedge poll or proactive."""
+    if not os.path.exists(CONTACTS_FILE):
+        return {}, 0
+    try:
+        with open(CONTACTS_FILE) as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"WARNING: corrupt contacts file {CONTACTS_FILE}: {e}; "
+              "treating as empty", file=sys.stderr, flush=True)
+        return {}, 1
+    if not isinstance(data, dict):
+        return {}, 1
+    out, bad = {}, 0
+    now = int(time.time())
+    for uid, ent in data.items():
+        if not isinstance(ent, dict):
+            bad += 1
+            continue
+        clean = {}
+        for field in ("context_token", "typing_ticket"):
+            v = ent.get(field)
+            if v is None:
+                continue
+            if isinstance(v, str) and v:
+                clean[field] = v
+            else:
+                bad += 1
+        for field in ("typing_ticket_at", "updated_at"):
+            v = ent.get(field)
+            if v is None:
+                continue
+            if _valid_epoch(v, now):
+                clean[field] = int(v)
+            elif field == "typing_ticket_at":
+                clean[field] = 0  # future/bad: force refresh
+                bad += 1
+            else:
+                bad += 1
+        out[str(uid)] = clean
+    return out, bad
+
+
 def load_contacts():
-    if os.path.exists(CONTACTS_FILE):
-        try:
-            with open(CONTACTS_FILE) as f:
-                data = json.load(f)
-        except Exception as e:
-            # Corrupt cache must not crash the whole command: warn on
-            # stderr (poll's stdout is machine-readable JSON) and fall
-            # back to an empty cache; the next poll rebuilds it.
-            print(f"WARNING: corrupt contacts file {CONTACTS_FILE}: {e}; "
-                  "treating as empty", file=sys.stderr, flush=True)
-            return {}
-        return data if isinstance(data, dict) else {}
-    return {}
+    return _load_contacts_checked()[0]
 
 
 def save_contacts(c):
     os.makedirs(BRIDGE, exist_ok=True)
     _atomic_write(CONTACTS_FILE, lambda f: json.dump(c, f))
+
+
+def _merge_contacts(owner_id, fields):
+    """Lock-held re-read + merge of just these fields for one owner,
+    so poll (context_token) and typing (ticket) cannot overwrite
+    each other's updates with stale whole-file snapshots. A corrupt
+    contacts file is left untouched. Best-effort, never raises."""
+    try:
+        if not _json_file_readable(CONTACTS_FILE):
+            return
+        with _best_effort_file_lock(
+                os.path.join(BRIDGE, "contacts.lock"),
+                blocking=True):
+            if not _json_file_readable(CONTACTS_FILE):
+                return
+            contacts = load_contacts()
+            entry = contacts.get(owner_id) or {}
+            entry.update(fields)
+            contacts[owner_id] = entry
+            save_contacts(contacts)
+    except Exception:
+        pass
 
 
 # --- Quote cache ------------------------------------------------------------
@@ -2113,8 +2703,41 @@ def _load_quote_cache():
         print(f"WARNING: quote cache {QUOTE_CACHE_FILE} is not an object; "
               f"treating as empty", file=sys.stderr, flush=True)
         return {"by_id": {}, "by_svr": {}}
-    by_id = data.get("by_id") if isinstance(data.get("by_id"), dict) else {}
-    by_svr = data.get("by_svr") if isinstance(data.get("by_svr"), dict) else {}
+    raw_by_id = data.get("by_id") if isinstance(data.get("by_id"), dict) else {}
+    raw_by_svr = data.get("by_svr") if isinstance(data.get("by_svr"), dict) else {}
+    by_id, bad = {}, 0
+    for mid, ent in raw_by_id.items():
+        if not isinstance(ent, dict):
+            bad += 1
+            continue
+        clean = {}
+        ok = True
+        for field in ("text", "kind", "from", "media_path"):
+            v = ent.get(field)
+            if v is None:
+                continue
+            if isinstance(v, str):
+                clean[field] = v
+            else:
+                ok = False
+        at = ent.get("at")
+        if _is_number(at):
+            clean["at"] = int(at)
+        elif at is not None:
+            ok = False
+        if not ok or "at" not in clean:
+            bad += 1
+            continue
+        by_id[str(mid)] = clean
+    by_svr = {}
+    for svr, mid in raw_by_svr.items():
+        if isinstance(mid, str):
+            by_svr[str(svr)] = mid
+        else:
+            bad += 1
+    if bad:
+        print(f"WARNING: quote cache holds {bad} wrong-shaped "
+              "entr(ies); ignoring them", file=sys.stderr, flush=True)
     return {"by_id": by_id, "by_svr": by_svr}
 
 
@@ -2123,15 +2746,25 @@ def _trim_quote_cache(cache):
     drop svr mappings that no longer point at a live entry."""
     now = int(time.time())
     by_id = cache["by_id"]
+
+    def _at(ent):
+        v = ent.get("at") if isinstance(ent, dict) else None
+        return int(v) if _is_number(v) else 0
+
     for mid in [m for m, e in by_id.items()
-                if now - int(e.get("at", 0) or 0) > QUOTE_CACHE_TTL]:
+                if now - _at(e) > QUOTE_CACHE_TTL]:
         del by_id[mid]
     if len(by_id) > QUOTE_CACHE_CAP:
-        ordered = sorted(by_id.items(), key=lambda kv: kv[1].get("at", 0))
+        ordered = sorted(by_id.items(), key=lambda kv: _at(kv[1]))
         for mid, _ in ordered[:len(by_id) - QUOTE_CACHE_CAP]:
             del by_id[mid]
     cache["by_svr"] = {s: m for s, m in cache["by_svr"].items()
                        if m in by_id}
+    if len(cache["by_svr"]) > 2 * QUOTE_CACHE_CAP:
+        # Bound the svr map too (insertion order = oldest first).
+        excess = len(cache["by_svr"]) - 2 * QUOTE_CACHE_CAP
+        for svr in list(cache["by_svr"])[:excess]:
+            del cache["by_svr"][svr]
 
 
 def _save_quote_cache(cache):
@@ -2148,28 +2781,26 @@ def _quote_cache_upsert(entries, svr_map=None):
     if not entries and not svr_map:
         return
     try:
-        fd = None
-        if fcntl is not None:
-            try:
-                fd = os.open(QUOTE_CACHE_LOCK_FILE,
-                             os.O_CREAT | os.O_RDWR, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            except Exception:
-                # Proceed unlocked: a lost cache entry is harmless, and
-                # blocking poll/send on a lock would be worse.
-                fd = None
-        try:
+        # Non-blocking: a lost cache entry is harmless, blocking
+        # poll/send (possibly inside the ledger lock) is not.
+        with _best_effort_file_lock(QUOTE_CACHE_LOCK_FILE) as locked:
+            if fcntl is not None and not locked:
+                return
             cache = _load_quote_cache()
-            cache["by_id"].update(entries)
+            for mid, ent in entries.items():
+                old = cache["by_id"].get(mid)
+                if old and old.get("media_path") \
+                        and not ent.get("media_path"):
+                    # An echo descriptor must not downgrade the richer
+                    # send-side entry: keep text/media_path, refresh at.
+                    merged = dict(old)
+                    merged["at"] = ent.get("at", old.get("at"))
+                    cache["by_id"][mid] = merged
+                else:
+                    cache["by_id"][mid] = ent
             if svr_map:
                 cache["by_svr"].update(svr_map)
             _save_quote_cache(cache)
-        finally:
-            if fd is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
     except Exception as e:
         print(f"WARNING: quote cache upsert failed: {e}",
               file=sys.stderr, flush=True)
@@ -2179,7 +2810,10 @@ def _quote_media_descriptor(t, item):
     if t == 2:
         return "[图片]"
     if t == 4:
-        name = (item.get("file_item") or {}).get("file_name", "")
+        sub = item.get("file_item") if isinstance(item, dict) else None
+        name = sub.get("file_name", "") if isinstance(sub, dict) else ""
+        if not isinstance(name, str):
+            name = ""
         return f"[文件：{name}]" if name else "[文件]"
     if t == 5:
         return "[视频]"
@@ -2198,7 +2832,11 @@ def _quote_resolve(loaded, pending_entries, pending_svr, ref_msg):
     if not isinstance(ref_msg, dict):
         return None, None
     ref_item = ref_msg.get("message_item") or {}
+    if not isinstance(ref_item, dict):
+        ref_item = {}
     target = ref_item.get("msg_id") or ref_msg.get("msg_id")
+    if isinstance(target, bool) or not isinstance(target, (str, int)):
+        target = None
     if not target and ref_msg.get("svr_id"):
         svr = str(ref_msg["svr_id"])
         target = (pending_svr or {}).get(svr) or \
@@ -2209,9 +2847,14 @@ def _quote_resolve(loaded, pending_entries, pending_svr, ref_msg):
             (loaded.get("by_id") or {}).get(str(target))
     fragment = None
     partial = ref_msg.get("partial_text") or {}
-    start, end = partial.get("start"), partial.get("end")
-    if start or end:
-        fragment = {"start": start, "end": end}
+    if isinstance(partial, dict):
+        start, end = partial.get("start"), partial.get("end")
+        start = start if isinstance(start, str) else None
+        end = end if isinstance(end, str) else None
+        if start or end:
+            fragment = {"start": start, "end": end}
+    if entry is not None and not isinstance(entry, dict):
+        entry = None
     return entry, fragment
 
 
@@ -2225,13 +2868,30 @@ def _quote_resolve(loaded, pending_entries, pending_svr, ref_msg):
 # deduped and pass through.
 SEEN_CAP = 500  # keep the most recent 500 ids; older ones roll off
 
-def load_seen():
+def _load_seen_checked():
+    """(ids, corrupt): ids normalized to strings. A file holding
+    unhashable/non-id elements is corrupt: callers get an empty set
+    for filtering but must not overwrite the file (mark_seen keeps
+    the corrupt-writeback guard)."""
     try:
         with open(SEEN_FILE) as f:
             ids = json.load(f)
-        return ids if isinstance(ids, list) else []
+    except FileNotFoundError:
+        return [], False
     except Exception:
-        return []
+        return [], True
+    if not isinstance(ids, list):
+        return [], True
+    out = []
+    for i in ids:
+        if isinstance(i, bool) or not isinstance(i, (str, int)):
+            return [], True
+        out.append(str(i))
+    return out, False
+
+
+def load_seen():
+    return _load_seen_checked()[0]
 
 
 def save_seen(ids, keep=SEEN_CAP):
@@ -2258,6 +2918,8 @@ def filter_seen(raw_msgs):
     seen_set = set(load_seen())
     kept, new_ids = [], []
     for m in raw_msgs:
+        if not isinstance(m, dict):
+            continue  # one malformed entry must not poison the batch
         mid = m.get("message_id")
         if mid is not None:
             mid = str(mid)
@@ -2275,7 +2937,15 @@ def mark_seen(ids):
         return
     seen = load_seen()
     have = set(seen)
-    merged = seen + [i for i in (str(x) for x in ids) if i not in have]
+    fresh = []
+    for x in ids:
+        if isinstance(x, bool) or not isinstance(x, (str, int)):
+            continue
+        sx = str(x)
+        if sx not in have:
+            have.add(sx)
+            fresh.append(sx)
+    merged = seen + fresh
     if len(merged) != len(seen) and _json_file_readable(SEEN_FILE):
         # A corrupt seen file is left in place instead of being
         # overwritten with just this batch: wiping the dedupe history
@@ -2540,8 +3210,10 @@ def _save_json_atomic(path, data):
 
 
 def save_owner(owner_id):
-    _save_json_atomic(_owner_path(),
-                      {"owner_id": owner_id, "owner_ids": [owner_id]})
+    _atomic_write(_owner_path(),
+                  lambda f: json.dump(
+                      {"owner_id": owner_id, "owner_ids": [owner_id]}, f),
+                  fsync=True)
 
 
 def load_bind_state():
@@ -2569,68 +3241,48 @@ def _bind_lock_token():
 
 
 def _acquire_bind_lock():
-    """Single-window lock: two bind commands must never race for the first
-    sender. Returns (fd, token), or None when another window holds the
-    lock. A lock older than 15 minutes is treated as stale ONLY when
-    its owner pid is dead (or the lock file is unreadable) — a slow
-    holder past 900s must not lose its window to a second bind. The
-    token is verified on release, so a holder can never delete a lock
-    it does not own."""
+    """Single-window lock via flock on bind.lock, held by fd for the
+    whole window. Process death releases it immediately (no 15-min
+    stale wait, no pid probing/EPERM/reuse races, no steal TOCTOU).
+    The file content (pid/token/started_at) is diagnostic only and
+    the file is never deleted on release -- unlinking would race a
+    successor's lock. A leftover bind.lock from the old O_EXCL scheme
+    is just a regular file here and locks fine. Returns (fd, token)
+    or None when another window holds it."""
     path = _bind_lock_path()
-    for _ in range(2):
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        return None
+    if fcntl is not None:
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            try:
-                if time.time() - os.path.getmtime(path) > 900:
-                    try:
-                        with open(path) as f:
-                            old = json.load(f)
-                        pid = old.get("pid")
-                    except Exception:
-                        pid = None
-                    alive = False
-                    if pid:
-                        try:
-                            os.kill(pid, 0)
-                            alive = True
-                        except OSError:
-                            alive = False
-                    if not alive:
-                        os.remove(path)
-                        continue
-            except FileNotFoundError:
-                continue
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
             return None
-        token = _bind_lock_token()
+    token = _bind_lock_token()
+    try:
+        os.ftruncate(fd, 0)
         os.write(fd, json.dumps(
             {"pid": os.getpid(), "token": token,
              "started_at": int(time.time())}).encode())
-        return (fd, token)
-    return None
+    except OSError:
+        pass
+    return (fd, token)
 
 
 def _release_bind_lock(lock):
-    """Release a lock from _acquire_bind_lock: only remove the lock
-    file when its token still matches (a stolen or replaced lock is
-    left alone). Accepts the (fd, token) tuple, or a bare fd for
-    backward compatibility (token check skipped)."""
-    if isinstance(lock, tuple):
-        fd, token = lock
-    else:
-        fd, token = lock, None
+    """Release by unlocking + closing; never delete the file (see
+    _acquire_bind_lock). Accepts the (fd, token) tuple or a bare fd."""
+    fd = lock[0] if isinstance(lock, tuple) else lock
     try:
-        os.close(fd)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
     except Exception:
         pass
     try:
-        if token is not None:
-            with open(_bind_lock_path()) as f:
-                current = json.load(f)
-            if current.get("token") != token:
-                return
-        os.remove(_bind_lock_path())
-    except (FileNotFoundError, ValueError, OSError):
+        os.close(fd)
+    except Exception:
         pass
 
 
@@ -2660,18 +3312,39 @@ def _deliver_pending_welcome(token):
     """Send any unsent welcome bubbles for a claimed owner, then commit the
     binding batch. Progress is persisted after every bubble, so re-running
     bind after a crash resumes where it stopped instead of re-binding or
-    re-sending from scratch."""
+    re-sending from scratch. The context_token prefers the freshest
+    contacts entry (the bind-time one may be stale after a re-login);
+    the binding cursor is only written when the session cursor has
+    not already advanced past it."""
     state = load_bind_state()
     owner_id = state.get("owner_id")
-    if not owner_id:
+    if not isinstance(owner_id, str) or not owner_id:
+        print("BIND_STATE_INVALID")
+        return 1
+    sent = state.get("welcome_sent", 0)
+    if isinstance(sent, bool) or not isinstance(sent, int) \
+            or not 0 <= sent <= len(WELCOME_MESSAGES):
         print("BIND_STATE_INVALID")
         return 1
     ctx = state.get("context_token")
-    if not ctx:
-        print("BIND_NO_CONTEXT_TOKEN")
+    if not isinstance(ctx, str) or not ctx:
+        ctx = None
+    contact = load_contacts().get(owner_id) or {}
+    contact_ctx = contact.get("context_token")
+    if isinstance(contact_ctx, str) and contact_ctx:
+        # contacts refreshes on every inbound message; bind_state is
+        # frozen at claim time. Prefer contacts when it is at least
+        # as new as the claim.
+        claimed_at = state.get("claimed_at")
+        updated_at = contact.get("updated_at")
+        if not _is_number(claimed_at) or not _is_number(updated_at) \
+                or updated_at >= claimed_at:
+            ctx = contact_ctx
+    if not ctx and sent < len(WELCOME_MESSAGES):
+        print("BIND_NO_CONTEXT_TOKEN: ask the owner to send the bot "
+              "any WeChat message first, then re-run bind")
         return 1
     claim = str(state.get("claim_id") or state.get("claimed_at") or "bind")
-    sent = int(state.get("welcome_sent") or 0)
     while sent < len(WELCOME_MESSAGES):
         client_id = f"muse-wechat-bind-{claim}-{sent}"
         ok, code = _send_welcome_segment(owner_id, ctx,
@@ -2686,12 +3359,23 @@ def _deliver_pending_welcome(token):
         sent += 1
         state["welcome_sent"] = sent
         save_bind_state(state)
-    commit = state.get("commit") or {}
-    if commit.get("cursor") and _json_file_readable(SESSION_FILE):
-        s = load_session()
-        s["cursor"] = commit["cursor"]
-        save_session(s)
-    mark_seen(commit.get("ids") or [])
+    commit = state.get("commit")
+    if not isinstance(commit, dict):
+        commit = {}
+    commit_cursor = commit.get("cursor")
+    if isinstance(commit_cursor, str) and commit_cursor \
+            and _json_file_readable(SESSION_FILE):
+        current = load_session().get("cursor")
+        # Only write when the session cursor has not moved past the
+        # binding batch: if a driver already polled beyond it,
+        # rewinding would redeliver everything in between. Legacy
+        # states without pre_cursor keep the old unconditional write.
+        pre_cursor = commit.get("pre_cursor")
+        if not current or current == commit_cursor \
+                or pre_cursor is None or current == pre_cursor:
+            _update_session({"cursor": commit_cursor})
+    ids = commit.get("ids")
+    mark_seen(ids if isinstance(ids, list) else [])
     # The welcome is fully delivered: open the 24h subscribe-question
     # window. The worker interprets an affirmative owner reply inside
     # the window as opting in (see the worker contract in AGENTS.md);
@@ -2874,8 +3558,7 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, challenge_code=None):
                 # waiting, so the normal driver never replays it later.
                 if new_buf != buf or new_ids:
                     if new_buf and _json_file_readable(SESSION_FILE):
-                        s["cursor"] = new_buf
-                        save_session(s)
+                        _update_session({"cursor": new_buf})
                     mark_seen(new_ids)
                     buf = new_buf
                 if locked:
@@ -2892,14 +3575,12 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, challenge_code=None):
             # Claim first, welcome second: once owner.json exists the
             # window is closed to everyone else, whatever happens next.
             save_owner(winner)
-            if winner_ctx and _json_file_readable(CONTACTS_FILE):
-                # A corrupt contacts file is left alone (the winner's
-                # token refreshes on their next inbound message);
-                # overwriting it would wipe every cached token.
-                contacts = load_contacts()
-                contacts[winner] = {"context_token": winner_ctx,
-                                    "updated_at": int(time.time())}
-                save_contacts(contacts)
+            if winner_ctx:
+                # Merge under lock (preserves any typing ticket); a
+                # corrupt contacts file is left alone inside.
+                _merge_contacts(winner,
+                                {"context_token": winner_ctx,
+                                 "updated_at": int(time.time())})
             source_id = next(
                 (str(m.get("message_id")) for m in fresh
                  if str(m.get("from_user_id")) == winner
@@ -2911,7 +3592,8 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS, challenge_code=None):
                 "claim_id": source_id,
                 "claimed_at": int(time.time()),
                 "welcome_sent": 0,
-                "commit": {"cursor": new_buf, "ids": new_ids},
+                "commit": {"cursor": new_buf, "ids": new_ids,
+                           "pre_cursor": buf},
             })
             return _deliver_pending_welcome(token)
         print("BIND_TIMEOUT")
@@ -2935,6 +3617,9 @@ def headers(token=None, app_only=False):
     }
     h.update(_app_headers())
     if token:
+        if not isinstance(token, str) or any(
+                ord(c) < 32 or ord(c) == 127 for c in token):
+            raise ValueError("bot_token is not a usable string")
         h["Authorization"] = f"Bearer {token}"
     return h
 
@@ -2955,28 +3640,75 @@ def api(method, path, body=None, token=None, timeout=40,
         data, complete = _read_capped(r, API_MAX_BYTES)
         if not complete:
             raise ValueError("API response exceeded size cap or truncated")
-        return json.loads(data.decode())
+        parsed = json.loads(data.decode())
+        if not isinstance(parsed, dict):
+            # Every caller expects an object; a bare list/string/null
+            # used to traceback outside their try blocks (poll wedged,
+            # ledger intent stranded). One check here covers all.
+            raise ValueError("API response is not an object")
+        return parsed
+
+
+def _load_session_checked():
+    """(session, problems): shape-validated session. bot_token/cursor/
+    baseurl must be strings, login_at a sane epoch; bad fields are
+    dropped (treated as missing) and named in problems so health can
+    warn instead of crashing or echoing a dict into a header."""
+    if not os.path.exists(SESSION_FILE):
+        return {}, []
+    try:
+        with open(SESSION_FILE) as f:
+            data = json.load(f)
+    except Exception as e:
+        print(f"WARNING: corrupt session file {SESSION_FILE}: {e}; "
+              "treating as empty", file=sys.stderr, flush=True)
+        return {}, ["session.json is corrupt (unparseable JSON)"]
+    if not isinstance(data, dict):
+        return {}, ["session.json is not an object"]
+    out, problems = {}, []
+    for field in ("bot_token", "cursor", "baseurl"):
+        v = data.get(field)
+        if v is None:
+            continue
+        if isinstance(v, str):
+            out[field] = v
+        else:
+            problems.append(f"session {field} is not a string")
+    login_at = data.get("login_at")
+    if login_at is not None:
+        if _valid_epoch(login_at):
+            out["login_at"] = int(login_at)
+        else:
+            problems.append("session login_at is not a sane timestamp")
+    return out, problems
 
 
 def load_session():
-    if os.path.exists(SESSION_FILE):
-        try:
-            with open(SESSION_FILE) as f:
-                data = json.load(f)
-        except Exception as e:
-            # Same rule as load_contacts: a corrupt session file degrades
-            # to "not logged in" (the caller's NO_TOKEN path) instead of
-            # crashing the command with a traceback.
-            print(f"WARNING: corrupt session file {SESSION_FILE}: {e}; "
-                  "treating as empty", file=sys.stderr, flush=True)
-            return {}
-        return data if isinstance(data, dict) else {}
-    return {}
+    return _load_session_checked()[0]
 
 
 def save_session(s):
     os.makedirs(BRIDGE, exist_ok=True)
-    _atomic_write(SESSION_FILE, lambda f: json.dump(s, f))
+    _atomic_write(SESSION_FILE, lambda f: json.dump(s, f), fsync=True)
+
+
+def _update_session(fields, force=False):
+    """Lock-held re-read + merge of just these session fields, so a
+    cursor commit cannot roll back a fresh login token (and vice
+    versa). A corrupt session file is left untouched. Never raises
+    for lock contention; write errors propagate to the caller only
+    when it already handled them (login), else best-effort callers
+    wrap."""
+    if not force and not _json_file_readable(SESSION_FILE):
+        return False
+    with _best_effort_file_lock(os.path.join(BRIDGE, "session.lock"),
+                                blocking=True):
+        if not force and not _json_file_readable(SESSION_FILE):
+            return False
+        session = load_session()
+        session.update(fields)
+        save_session(session)
+        return True
 
 
 def _local_token_list():
@@ -3000,22 +3732,41 @@ def _fetch_qrcode():
                {"local_token_list": _local_token_list()})
 
 
+_QR_IMAGE_EXTS = ("png", "jpg", "jpeg", "gif", "webp")
+
+
 def _print_qrcode(data):
     """Print a fetched QR code in cmd_qrcode's format. Returns the
-    qrcode string, for the login loop's auto-refresh."""
+    qrcode string, for the login loop's auto-refresh. Raises
+    ValueError on a malformed payload (callers report QR failure
+    instead of traceback). The image is written O_EXCL at 0600 with
+    an allowlisted extension, never following a planted symlink."""
+    if not isinstance(data, dict) or not data.get("qrcode"):
+        raise ValueError("qrcode response has no qrcode")
     qrcode = data["qrcode"]
     img = data.get("qrcode_img_content", "")
     if not isinstance(img, str):
         img = ""
     if img.startswith("data:image/"):
-        header, b64 = img.split(",", 1)
-        m = re.search(r"data:image/(\w+)", header)
-        ext = m.group(1) if m else "png"
+        header, sep, b64 = img.partition(",")
+        m = re.search(r"data:image/([A-Za-z0-9.+-]+)", header)
+        ext = m.group(1).lower() if m else "png"
+        if ext not in _QR_IMAGE_EXTS:
+            ext = "png"
+        if not sep:
+            raise ValueError("qrcode image payload malformed")
+        raw = base64.b64decode(b64, validate=False)
         path = os.path.join(BRIDGE, f"qrcode.{ext}")
         os.makedirs(BRIDGE, exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(base64.b64decode(b64))
-        os.chmod(path, 0o600)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
         print(f"QR_IMAGE:{path}")
     elif img.startswith("http"):
         try:
@@ -3028,24 +3779,39 @@ def _print_qrcode(data):
 
 
 def _remove_qrcode_images():
-    """Remove temporary login QR images after authorization succeeds."""
-    for name in os.listdir(BRIDGE):
-        if name.startswith("qrcode.") and name.rsplit(".", 1)[-1].lower() in ("png", "jpg", "jpeg", "gif", "webp"):
+    """Remove temporary login QR images (any qrcode.* file)."""
+    try:
+        names = os.listdir(BRIDGE)
+    except OSError:
+        return
+    for name in names:
+        if name.startswith("qrcode."):
             try:
                 os.remove(os.path.join(BRIDGE, name))
             except OSError:
                 pass
 
+
 def cmd_qrcode():
-    _print_qrcode(_fetch_qrcode())
+    try:
+        _print_qrcode(_fetch_qrcode())
+    except Exception as e:
+        print(f"QR_FETCH_FAILED:{type(e).__name__}")
+        return 1
+    return 0
 
 
 def _save_login_session(st):
-    s = load_session()
-    s["bot_token"] = st["bot_token"]
-    s["baseurl"] = st.get("baseurl", "")
-    s["login_at"] = int(time.time())
-    save_session(s)
+    """Persist a fresh login (merge under lock: cursor survives for
+    same-account rebind) and clear any token-stale marker -- the new
+    token gets its own backoff window."""
+    baseurl = st.get("baseurl", "")
+    _update_session({
+        "bot_token": st["bot_token"],
+        "baseurl": baseurl if isinstance(baseurl, str) else "",
+        "login_at": int(time.time()),
+    }, force=True)  # login rebuilds a corrupt session by design
+    _clear_token_stale()
 
 
 def _validate_redirect_host(host):
@@ -3227,7 +3993,8 @@ def cmd_login(qrcode, wait_secs=300, verify_code=None):
             pending_pin = pin
             continue
         if status == "confirmed":
-            if not st.get("bot_token"):
+            if not isinstance(st.get("bot_token"), str) \
+                    or not st.get("bot_token"):
                 print("LOGIN_FAILED:confirmed_no_token")
                 return 1
             _save_login_session(st)
@@ -3289,6 +4056,7 @@ def cmd_login(qrcode, wait_secs=300, verify_code=None):
             continue
         if status in ("expired", "verify_code_blocked"):
             if refreshes >= 3:
+                _remove_qrcode_images()
                 print(f"LOGIN_FAILED:{_single_line(status)} — QR refresh limit "
                       "reached, start login again later", flush=True)
                 return 1
@@ -3298,15 +4066,16 @@ def cmd_login(qrcode, wait_secs=300, verify_code=None):
             poll_base_url = None
             try:
                 data = _fetch_qrcode()
+                qrcode = _print_qrcode(data)
             except Exception as e:
                 print(f"QR_REFRESH_ERROR:{type(e).__name__}", flush=True)
                 return 1
-            qrcode = _print_qrcode(data)
             # Keep the ORIGINAL deadline — refreshing the QR must
             # not silently stretch the wait. The loop exits on the
             # original deadline with LOGIN_TIMEOUT.
             continue
         if status == "canceled":
+            _remove_qrcode_images()
             print(f"LOGIN_FAILED:{_single_line(status)}")
             return 1
         # wait / scaned / anything unknown: keep polling. A scaned
@@ -3314,6 +4083,7 @@ def cmd_login(qrcode, wait_secs=300, verify_code=None):
         # pending_pin is already cleared, so it is not resent.
         _ = submitted_pin
         time.sleep(2)
+    _remove_qrcode_images()
     print("LOGIN_TIMEOUT")
     return 1
 
@@ -3337,7 +4107,10 @@ def _note_token_stale():
     now = int(time.time())
     try:
         with open(TOKEN_STALE_FILE) as f:
-            first = int(json.load(f).get("first_seen", now))
+            raw = json.load(f).get("first_seen", now)
+        # A future/absurd first_seen would silence TOKEN_EXPIRED
+        # forever; reset it to now (fresh backoff window).
+        first = int(raw) if _valid_epoch(raw, now) else now
     except Exception:
         first = now
     try:
@@ -3396,9 +4169,20 @@ def cmd_poll():
         # from a failed response, and never clear the stale marker.
         print(f"POLL_ERROR:getupdates {failure[0]}={failure[1]}")
         return 1
+    raw_msgs = data.get("msgs")
+    if raw_msgs is not None and not isinstance(raw_msgs, list):
+        print("POLL_ERROR:getupdates msgs=invalid")
+        return 1
     _clear_token_stale()
-    new_buf = data.get("get_updates_buf") or buf
-    fresh, new_ids = filter_seen(data.get("msgs") or [])
+    new_buf = data.get("get_updates_buf")
+    if not isinstance(new_buf, str) or not new_buf:
+        new_buf = buf
+    fresh, new_ids = filter_seen(raw_msgs or [])
+    malformed = sum(1 for m in (raw_msgs or [])
+                    if not isinstance(m, dict))
+    if malformed:
+        _diag_write({"ts": int(time.time()), "event": "msgs_malformed",
+                     "count": malformed})
     try:
         _dl_respawn_stale()
     except Exception:
@@ -3406,8 +4190,7 @@ def cmd_poll():
     owners = load_owner_ids()
     filtered_senders = []
     msgs = []
-    contacts = load_contacts()
-    contacts_dirty = False  # L1: only write contacts when this round changed them
+    contacts_updates = {}  # owner -> fields, merged under lock at end
     quote_cache = None  # L2: lazy — loaded on the first ref_msg, not every round
     pending_entries = {}
     pending_svr = {}
@@ -3421,10 +4204,18 @@ def cmd_poll():
             # the full text of bot messages it sent.
             parts = []
             kinds = []
-            for item in m.get("item_list") or []:
-                t = item.get("type") or 0
+            item_list = m.get("item_list")
+            for item in item_list if isinstance(item_list, list) else []:
+                if not isinstance(item, dict):
+                    continue
+                t = item.get("type")
+                if isinstance(t, bool) or not isinstance(t, int):
+                    continue
                 if t == 1:
-                    tx = (item.get("text_item") or {}).get("text", "")
+                    sub = item.get("text_item")
+                    tx = sub.get("text", "") if isinstance(sub, dict) else ""
+                    if not isinstance(tx, str):
+                        tx = ""
                     if tx:
                         parts.append(tx)
                         kinds.append("text")
@@ -3444,7 +4235,9 @@ def cmd_poll():
         if m.get("message_type") != 1:  # 只要用户发来的消息
             continue
         from_id = m.get("from_user_id")
-        if from_id is not None:
+        if isinstance(from_id, bool) or not isinstance(from_id, (str, int)):
+            from_id = None
+        elif from_id is not None:
             from_id = str(from_id)
         if from_id not in owners:
             # Owner allowlist (code-enforced): a stranger's message is
@@ -3459,25 +4252,32 @@ def cmd_poll():
                 filtered_senders.append(from_id)
             continue
         ctx = m.get("context_token")
+        if not isinstance(ctx, str) or not ctx:
+            ctx = None
         if from_id and ctx:
-            # Merge, don't replace: the entry may also carry a cached
-            # typing_ticket, which a whole-entry overwrite would drop
-            # on every inbound message (forcing a getconfig re-fetch
-            # exactly when typing is needed most).
-            contacts.setdefault(from_id, {}).update(
-                {"context_token": ctx, "updated_at": int(time.time())})
-            contacts_dirty = True
+            contacts_updates[from_id] = {
+                "context_token": ctx, "updated_at": int(time.time())}
         cache_parts = []
         cache_kinds = []
         cache_media_path = None
-        for item in m.get("item_list") or []:
-            t = item.get("type") or 0
+        item_list = m.get("item_list")
+        for item_index, item in enumerate(
+                item_list if isinstance(item_list, list) else []):
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if isinstance(t, bool) or not isinstance(t, int):
+                t = 0
             kind = ITEM_TYPE_NAMES.get(t, f"unknown_{t}")
             entry = {"from_user_id": from_id, "context_token": ctx, "kind": kind,
                      "message_id": m.get("message_id"),
                      "queued_at": int(time.time())}
             if t == 1:  # TEXT
-                entry["text"] = (item.get("text_item") or {}).get("text", "")
+                sub = item.get("text_item")
+                entry["text"] = (sub.get("text", "")
+                                 if isinstance(sub, dict) else "")
+                if not isinstance(entry["text"], str):
+                    entry["text"] = ""
                 if entry["text"]:
                     cache_parts.append(entry["text"])
                     cache_kinds.append("text")
@@ -3490,8 +4290,14 @@ def cmd_poll():
                         entry["download_task_ids"] = _dl_cmd["task_ids"]
                         entry["download_command_handled"] = True
             elif t == 3:  # VOICE: 可能带语音转写文本
-                entry["text"] = (item.get("voice_item") or {}).get("text", "")
-                entry["voice_duration_ms"] = (item.get("voice_item") or {}).get("playtime", 0)
+                sub = item.get("voice_item")
+                sub = sub if isinstance(sub, dict) else {}
+                entry["text"] = sub.get("text", "")
+                if not isinstance(entry["text"], str):
+                    entry["text"] = ""
+                playtime = sub.get("playtime", 0)
+                entry["voice_duration_ms"] = (
+                    playtime if _is_number(playtime) else 0)
                 if entry["text"]:
                     cache_parts.append(entry["text"])
                     cache_kinds.append("voice")
@@ -3499,14 +4305,18 @@ def cmd_poll():
                     p = download_media_item(item, t)
                     if p:
                         entry["media_path"] = p
-                        cache_media_path = p
+                        if cache_media_path is None:
+                            cache_media_path = p
                 except Exception as e:
                     entry["media_error"] = str(e)[:100]
                     _diag_media(t, "exception", err_type=type(e).__name__,
                                 err=str(e)[:120])
             elif t in (2, 4, 5):  # IMAGE / FILE / VIDEO
                 if t == 4:
-                    entry["file_name"] = (item.get("file_item") or {}).get("file_name", "")
+                    sub = item.get("file_item")
+                    fname = (sub.get("file_name", "")
+                             if isinstance(sub, dict) else "")
+                    entry["file_name"] = fname if isinstance(fname, str) else ""
                 cache_parts.append(_quote_media_descriptor(t, item))
                 cache_kinds.append(ITEM_TYPE_NAMES.get(t, "text"))
                 _dl_failed = False
@@ -3514,7 +4324,8 @@ def cmd_poll():
                     p = download_media_item(item, t)
                     if p:
                         entry["media_path"] = p
-                        cache_media_path = p
+                        if cache_media_path is None:
+                            cache_media_path = p
                     else:
                         _dl_failed = True
                 except Exception as e:
@@ -3531,13 +4342,15 @@ def cmd_poll():
                     if _dl_item_retryable(item, t):
                         try:
                             task = _dl_start_or_reuse(
-                                item, t, from_id, m.get("message_id"), ctx)
+                                item, t, from_id, m.get("message_id"), ctx,
+                                item_index=item_index)
                         except Exception:
                             task = None
                     if task and task.get("status") == "done" \
                             and task.get("media_path"):
                         entry["media_path"] = task["media_path"]
-                        cache_media_path = task["media_path"]
+                        if cache_media_path is None:
+                            cache_media_path = task["media_path"]
                         entry.pop("media_error", None)
                     elif task:
                         entry["media_pending"] = True
@@ -3560,15 +4373,25 @@ def cmd_poll():
             ref_msg = item.get("ref_msg")
             if isinstance(ref_msg, dict) and ref_msg:
                 ref_item = ref_msg.get("message_item") or {}
-                if ref_item.get("msg_id"):
-                    entry["ref_msg_id"] = str(ref_item["msg_id"])
-                if ref_msg.get("svr_id"):
-                    entry["ref_svr_id"] = str(ref_msg["svr_id"])
-                    if ref_item.get("msg_id"):
+                if not isinstance(ref_item, dict):
+                    ref_item = {}
+                ref_id = ref_item.get("msg_id")
+                if isinstance(ref_id, bool) \
+                        or not isinstance(ref_id, (str, int)):
+                    ref_id = None
+                if ref_id:
+                    entry["ref_msg_id"] = str(ref_id)
+                svr_id = ref_msg.get("svr_id")
+                if isinstance(svr_id, bool) \
+                        or not isinstance(svr_id, (str, int)):
+                    svr_id = None
+                if svr_id:
+                    entry["ref_svr_id"] = str(svr_id)
+                    if ref_id:
                         # Learn the svr -> msg mapping for later quotes
                         # that carry only svr_id.
-                        pending_svr[str(ref_msg["svr_id"])] = str(ref_item["msg_id"])
-                if ref_msg.get("title"):
+                        pending_svr[str(svr_id)] = str(ref_id)
+                if isinstance(ref_msg.get("title"), str) and ref_msg["title"]:
                     entry["quoted_title"] = ref_msg["title"]
                 if quote_cache is None:
                     quote_cache = _load_quote_cache()
@@ -3592,12 +4415,10 @@ def cmd_poll():
             pending_entries[str(m["message_id"])] = cache_entry
     if pending_entries or pending_svr:
         _quote_cache_upsert(pending_entries, pending_svr)
-    if contacts_dirty and _json_file_readable(CONTACTS_FILE):
-        # Skip the save when the file on disk is corrupt: the merged
-        # dict would otherwise overwrite every cached context token
-        # with just this round's sender. The tokens refresh on the
-        # next inbound message; the corrupt file stays for inspection.
-        save_contacts(contacts)
+    for owner_id, fields in contacts_updates.items():
+        # Lock-held merge: cannot clobber a typing ticket written
+        # concurrently, and a corrupt file stays for inspection.
+        _merge_contacts(owner_id, fields)
     # Async echo check (issue #8, item 3): confirm sent messages
     # against this round's echoes; never raises, never resends.
     _check_delivery_pending(echo_ids)
@@ -3639,26 +4460,27 @@ def cmd_commit():
         # into seen_ids, polluting the dedupe filter.
         print("COMMIT_ERROR:ids must be a list")
         return 1
+    if len(ids) > 10000 or any(
+            isinstance(i, bool) or not isinstance(i, (str, int))
+            for i in ids):
+        print("COMMIT_ERROR:ids must be at most 10000 string/int ids")
+        return 1
     cursor = payload.get("cursor")
     if cursor is not None and not isinstance(cursor, str):
         print("COMMIT_ERROR:cursor must be a string")
         return 1
     mark_seen(ids)
-    if cursor and _json_file_readable(SESSION_FILE):
-        # A corrupt session file must never be overwritten with a
-        # cursor-only dict (that would wipe bot_token): skip the
-        # cursor save, the next poll re-fetches the batch and the
-        # seen ids filter it.
-        s = load_session()
-        s["cursor"] = cursor
-        save_session(s)
+    if cursor:
+        # Lock-held merge; a corrupt session file is left untouched
+        # (next poll re-fetches, seen ids filter the redelivery).
+        _update_session({"cursor": cursor})
     print("COMMIT_OK")
     return 0
 
 
 def _send_raw(to_user_id, context_token, text, token, client_id=None):
     if client_id is None:
-        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+        client_id = _new_client_id()
     body = {
         "msg": {
             "from_user_id": "",
@@ -3684,9 +4506,13 @@ def _send_raw(to_user_id, context_token, text, token, client_id=None):
 # only ids, outcomes and error type names.
 
 def _audit_send(direction, to_user_id, client_id, result, error=None,
-                attempt=1, elapsed_ms=None):
+                attempt=1, elapsed_ms=None, text_len=None,
+                media_type=None, size_bytes=None, kind=None):
     """Append one JSON line to the send audit log. Never raises: a logging
-    failure must not change the outcome of the send itself."""
+    failure must not change the outcome of the send itself. Records
+    lengths/sizes/kinds only -- never text, file names or tokens.
+    Append+trim run under one lock so concurrent writers cannot
+    lose rows to a stale trim snapshot."""
     try:
         entry = {"ts": int(time.time()), "direction": direction,
                  "to": to_user_id, "client_id": client_id,
@@ -3695,20 +4521,35 @@ def _audit_send(direction, to_user_id, client_id, result, error=None,
             entry["error"] = error
         if elapsed_ms is not None:
             entry["elapsed_ms"] = elapsed_ms
-        with open(SEND_AUDIT_FILE, "a") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        try:
-            os.chmod(SEND_AUDIT_FILE, 0o600)
-        except Exception:
-            pass
-        try:
-            with open(SEND_AUDIT_FILE) as f:
-                lines = f.readlines()
-        except Exception:
-            return
-        if len(lines) > SEND_AUDIT_CAP:
-            _atomic_write(SEND_AUDIT_FILE,
-                          lambda f: f.writelines(lines[-SEND_AUDIT_CAP:]))
+        if text_len is not None:
+            entry["text_len"] = text_len
+        if media_type is not None:
+            entry["media_type"] = media_type
+        if size_bytes is not None:
+            entry["size_bytes"] = size_bytes
+        if kind is not None:
+            entry["kind"] = kind
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        with _best_effort_file_lock(
+                os.path.join(BRIDGE, "send_audit.lock"),
+                blocking=True) as locked:
+            with open(SEND_AUDIT_FILE, "a") as f:
+                f.write(line)
+            try:
+                os.chmod(SEND_AUDIT_FILE, 0o600)
+            except Exception:
+                pass
+            if not locked and fcntl is not None:
+                return
+            try:
+                with open(SEND_AUDIT_FILE) as f:
+                    lines = f.readlines()
+            except Exception:
+                return
+            if len(lines) > SEND_AUDIT_CAP:
+                _atomic_write(SEND_AUDIT_FILE,
+                              lambda f: f.writelines(
+                                  lines[-SEND_AUDIT_CAP:]))
     except Exception:
         pass
 
@@ -3722,35 +4563,65 @@ class LedgerCorrupt(Exception):
     a fresh client_id the server cannot dedupe against."""
 
 
+DELIVERY_PENDING_LOCK_FILE = os.path.join(BRIDGE, "delivery_pending.lock")
+
+
 def _load_delivery_pending():
     """Pending echo confirmations: {message_id: {to, client_id, at, kind}}.
-    Fail-open on purpose: a damaged file reads as empty instead of
-    aborting the poll round — a missed confirmation is a lost signal,
-    never a lost message."""
+    Fail-open on purpose: a damaged file/entry reads as absent instead
+    of aborting the poll round -- a missed confirmation is a lost
+    signal, never a lost message."""
     try:
         with open(DELIVERY_PENDING_FILE) as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
     except (FileNotFoundError, ValueError, OSError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for mid, ent in data.items():
+        if not isinstance(ent, dict):
+            continue
+        at = ent.get("at")
+        if not _is_number(at):
+            continue
+        out[str(mid)] = {
+            "to": ent.get("to") if isinstance(ent.get("to"), str) else "",
+            "client_id": (ent.get("client_id")
+                          if isinstance(ent.get("client_id"), str) else ""),
+            "at": int(at),
+            "kind": (ent.get("kind")
+                     if isinstance(ent.get("kind"), str) else "text"),
+        }
+    return out
 
 
 def _record_delivery_pending(message_id, to_user_id, client_id, kind):
     """Note a successfully sent message for echo confirmation.
     Never raises and never changes the send outcome: a failure to
-    record only loses the confirmation signal."""
+    record only loses the confirmation signal. Read-modify-write
+    under a non-blocking flock (poll's check races send's record);
+    contended = skip this record rather than block the send."""
     try:
-        pending = _load_delivery_pending()
-        pending[str(message_id)] = {
-            "to": to_user_id, "client_id": client_id,
-            "at": int(time.time()), "kind": kind}
-        if len(pending) > DELIVERY_PENDING_CAP:
-            for mid in sorted(pending,
-                              key=lambda m: pending[m].get("at", 0)
-                              )[:len(pending) - DELIVERY_PENDING_CAP]:
-                del pending[mid]
-        _atomic_write(DELIVERY_PENDING_FILE,
-                      lambda f: json.dump(pending, f))
+        with _best_effort_file_lock(DELIVERY_PENDING_LOCK_FILE) as locked:
+            if fcntl is not None and not locked:
+                return
+            pending = _load_delivery_pending()
+            pending[str(message_id)] = {
+                "to": to_user_id, "client_id": client_id,
+                "at": int(time.time()), "kind": kind}
+            pruned = []
+            if len(pending) > DELIVERY_PENDING_CAP:
+                for mid in sorted(pending,
+                                  key=lambda m: pending[m].get("at", 0)
+                                  )[:len(pending) - DELIVERY_PENDING_CAP]:
+                    pruned.append((mid, pending.pop(mid)))
+            _atomic_write(DELIVERY_PENDING_FILE,
+                          lambda f: json.dump(pending, f))
+        for _mid, ent in pruned:
+            _audit_send("delivery", ent.get("to") or "",
+                        ent.get("client_id") or "", "echo_pruned",
+                        kind=ent.get("kind"))
     except Exception:
         pass
 
@@ -3760,34 +4631,35 @@ def _check_delivery_pending(echo_ids, now=None):
     Returns (confirmed, unconfirmed) message_id lists. An echo within
     the timeout confirms the send; an entry older than
     DELIVERY_ECHO_TIMEOUT with no echo is reported no_echo in the
-    audit log and dropped. Never raises: a failure here must not
-    break the poll round. Never resends: an unconfirmed message may
-    still have been delivered, so the only action is the audit line."""
+    audit log (with its kind) and dropped. Never raises: a failure
+    here must not break the poll round. Never resends."""
     now = int(now if now is not None else time.time())
     try:
-        pending = _load_delivery_pending()
+        with _best_effort_file_lock(DELIVERY_PENDING_LOCK_FILE) as locked:
+            if fcntl is not None and not locked:
+                return [], []
+            pending = _load_delivery_pending()
+            if not pending:
+                return [], []
+            confirmed = [mid for mid in pending if mid in echo_ids]
+            unconfirmed = [mid for mid, ent in pending.items()
+                           if mid not in echo_ids
+                           and now - ent["at"] > DELIVERY_ECHO_TIMEOUT]
+            if not confirmed and not unconfirmed:
+                return [], []
+            audit_rows = [(pending[mid].get("to") or "",
+                           pending[mid].get("client_id") or "",
+                           pending[mid].get("kind"))
+                          for mid in unconfirmed]
+            for mid in confirmed + unconfirmed:
+                pending.pop(mid, None)
+            _atomic_write(DELIVERY_PENDING_FILE,
+                          lambda f: json.dump(pending, f))
+        for to, cid, kind in audit_rows:
+            _audit_send("delivery", to, cid, "no_echo", kind=kind)
+        return confirmed, unconfirmed
     except Exception:
         return [], []
-    if not pending:
-        return [], []
-    confirmed = [mid for mid in pending if mid in echo_ids]
-    unconfirmed = [mid for mid, ent in pending.items()
-                   if mid not in echo_ids
-                   and now - int(ent.get("at", 0)) > DELIVERY_ECHO_TIMEOUT]
-    if not confirmed and not unconfirmed:
-        return [], []
-    try:
-        for mid in unconfirmed:
-            ent = pending.get(mid) or {}
-            _audit_send("delivery", ent.get("to") or "",
-                        ent.get("client_id") or "", "no_echo")
-        for mid in confirmed + unconfirmed:
-            pending.pop(mid, None)
-        _atomic_write(DELIVERY_PENDING_FILE,
-                      lambda f: json.dump(pending, f))
-    except Exception:
-        pass
-    return confirmed, unconfirmed
 
 
 def _load_send_ledger():
@@ -3810,6 +4682,24 @@ def _load_send_ledger():
         raise LedgerCorrupt(f"send ledger unreadable: {e}")
     if not isinstance(data, dict):
         raise LedgerCorrupt("send ledger is not an object")
+    now = int(time.time())
+    for key, ent in data.items():
+        # Fail closed on any wrong-shaped entry: silently dropping a
+        # recorded success risks a duplicate send, and a half-trusted
+        # ledger is worse than a loud stop for manual inspection.
+        if not isinstance(ent, dict):
+            raise LedgerCorrupt(f"send ledger entry {key!r} is not an object")
+        cid = ent.get("client_id")
+        if not isinstance(cid, str) or not cid:
+            raise LedgerCorrupt(f"send ledger entry {key!r} has no client_id")
+        at = ent.get("at")
+        if not _valid_epoch(at, now):
+            raise LedgerCorrupt(f"send ledger entry {key!r} has a bad at")
+        status = ent.get("status")
+        if status not in (None, "intent", "sent"):
+            raise LedgerCorrupt(f"send ledger entry {key!r} has bad status")
+        if status is None and ent.get("result") != "ok":
+            raise LedgerCorrupt(f"send ledger entry {key!r} is legacy-non-ok")
     return data
 
 
@@ -3832,10 +4722,12 @@ def _ledger_entry_is_sent(ent):
 
 
 def _ledger_entry_is_fresh(ent):
-    try:
-        return int(time.time()) - int(ent.get("at", 0)) < SEND_LEDGER_TTL
-    except (TypeError, ValueError):
+    if not isinstance(ent, dict):
         return False
+    at = ent.get("at")
+    if not _valid_epoch(at):
+        return False
+    return int(time.time()) - int(at) < SEND_LEDGER_TTL
 
 
 def _check_send_ledger(key):
@@ -3859,7 +4751,8 @@ def _write_send_ledger(book):
     dedupe can no longer cover it). tmp+replace already gives
     atomicity; no fsync by design (a torn write is impossible, a lost
     write is reported loudly instead)."""
-    _atomic_write(SEND_LEDGER_FILE, lambda f: json.dump(book, f))
+    _atomic_write(SEND_LEDGER_FILE, lambda f: json.dump(book, f),
+                  fsync=True)
 
 
 def _prune_send_ledger(book, now):
@@ -3983,7 +4876,7 @@ def _resolve_send_intent(key):
             return ent.get("client_id"), True
         if ent.get("status") == "intent" and ent.get("client_id"):
             return ent["client_id"], False
-    client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+    client_id = _new_client_id()
     book = _prune_send_ledger(book, now)
     book[key] = {"client_id": client_id, "at": now, "status": "intent"}
     _write_send_ledger(book)
@@ -4045,14 +4938,17 @@ def _classify_send_response(data, require_message_id=False):
         return "app_error"
     if _is_session_pause(data):
         return "token_expired"
-    for field in ("ret", "code"):
+    for field in ("ret", "errcode", "code"):
         if field not in data or data[field] is None:
             continue
         value = _numeric_code(data[field])
         if value is None or value != 0:
             return "app_error"
-    if require_message_id and not data.get("message_id"):
-        return "app_error"
+    if require_message_id:
+        mid = data.get("message_id")
+        if isinstance(mid, bool) or not isinstance(mid, (str, int)) \
+                or not str(mid):
+            return "app_error"
     return "ok"
 
 
@@ -4076,7 +4972,8 @@ def _validate_send_text(text):
     返回 None 表示通过，否则返回错误码。"""
     if text is None or text.strip() == "":
         return "SEND_TEXT_EMPTY"
-    if text.strip().startswith("--"):
+    stripped = text.strip().lstrip("\ufeff\u200b\u200c\u200d").strip()
+    if stripped.startswith("--"):
         return "SEND_TEXT_LOOKS_LIKE_FLAG"
     return None
 
@@ -4094,7 +4991,10 @@ _SENSITIVE_SEND_BASENAMES = {
     "send_audit.jsonl", "seen_ids.json", "quote_cache.json",
     "delivery_pending.json", "bind_state.json", "token_stale.json",
     "subscribe_ask.json", "update_offer.json", "download_done.json",
-    "llm_history.json", "owner_baseline.json",
+    "llm_history.json", "owner_baseline.json", "shared-context.md",
+    "ilink-pending.json", "ilink-processing.json",
+    "ilink-commit-pending.json", "inbound_diag.log", "poll.log",
+    "authorized_keys", "qrcode.png",
     ".env", "credentials", "credentials.json", "id_rsa", "id_ed25519",
     "id_ecdsa", "id_dsa", ".netrc", ".npmrc", ".pypirc",
 }
@@ -4106,6 +5006,7 @@ _SENSITIVE_SEND_DIRS = (
     os.path.join(os.path.expanduser("~"), ".gnupg"),
     os.path.join(os.path.expanduser("~"), ".kube"),
     os.path.join(os.path.expanduser("~"), ".docker"),
+    os.path.join(os.path.expanduser("~"), ".config"),
 )
 
 
@@ -4131,9 +5032,23 @@ def _validate_send_file_path(path):
     if base in _SENSITIVE_SEND_BASENAMES or base.endswith(
             _SENSITIVE_SEND_SUFFIXES):
         return "SEND_FILE_FORBIDDEN"
-    # History tmp files (llm_history.json.tmp-<pid>) hold the same
-    # recent conversation text as llm_history.json itself.
+    # Pattern variants of the same secrets: .env.* / *.env, state
+    # backups and tmp/corrupt copies (session.json.bak,
+    # owner.json.corrupt-<epoch>, send_ledger.json.tmp-<pid>, ...),
+    # QR images, and .git internals.
+    if base.startswith(".env.") or base.endswith(".env"):
+        return "SEND_FILE_FORBIDDEN"
+    if base.startswith("qrcode."):
+        return "SEND_FILE_FORBIDDEN"
+    for name in _SENSITIVE_SEND_BASENAMES:
+        if base.startswith(name + ".tmp") \
+                or base.startswith(name + ".corrupt") \
+                or base == name + ".bak":
+            return "SEND_FILE_FORBIDDEN"
     if base.startswith("llm_history.json.tmp"):
+        return "SEND_FILE_FORBIDDEN"
+    parts = real.split(os.sep)
+    if ".git" in parts:
         return "SEND_FILE_FORBIDDEN"
     # Bridge state files, wherever the data dir currently points
     # (tests and deployments may reassign these globals).
@@ -4206,7 +5121,7 @@ def cmd_proactive(to_user_id, text, key=None):
             print("SEND_ALREADY_SENT")
             return 0
     else:
-        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+        client_id = _new_client_id()
     contacts = load_contacts()
     ctx = (contacts.get(to_user_id) or {}).get("context_token")
     if not ctx:
@@ -4223,7 +5138,8 @@ def cmd_proactive(to_user_id, text, key=None):
     retry = _proactive_needs_tokenless_retry(data, require_message_id=True)
     _audit_send("proactive", to_user_id, client_id,
                 "app_error" if retry else "ok",
-                elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
+                elapsed_ms=int((time.time() - t0) * 1000), attempt=1,
+                text_len=len(text))
     if _classify_send_response(data, require_message_id=True) == "token_expired":
         return _report_token_status()
     if retry:
@@ -4240,7 +5156,8 @@ def cmd_proactive(to_user_id, text, key=None):
         outcome2 = _classify_send_response(data, require_message_id=True)
         _audit_send("proactive", to_user_id, client_id,
                     "ok" if outcome2 == "ok" else "app_error",
-                    elapsed_ms=int((time.time() - t0) * 1000), attempt=2)
+                    elapsed_ms=int((time.time() - t0) * 1000), attempt=2,
+                    text_len=len(text))
         if outcome2 == "token_expired":
             return _report_token_status()
         if outcome2 != "ok":
@@ -4316,7 +5233,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
             print("SEND_ALREADY_SENT")
             return 0
     else:
-        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+        client_id = _new_client_id()
     body = {
         "msg": {
             "from_user_id": "",
@@ -4347,7 +5264,8 @@ def cmd_send(to_user_id, context_token, text, key=None):
         outcome = _classify_send_response(data, require_message_id=True)
         _audit_send("send", to_user_id, client_id,
                     "ok" if outcome == "ok" else "app_error",
-                    elapsed_ms=int((time.time() - t0) * 1000), attempt=attempt)
+                    elapsed_ms=int((time.time() - t0) * 1000), attempt=attempt,
+                    text_len=len(text))
         if outcome == "token_expired":
             return _report_token_status()
         if outcome != "ok":
@@ -4386,12 +5304,11 @@ def _typing_ticket(to_user_id, token, force=False):
     缓存时间清零安排下一次调用重试刷新。"""
     contacts = load_contacts()
     entry = contacts.get(to_user_id) or {}
-    if not isinstance(entry, dict):
-        entry = {}
     now = int(time.time())
     cached = entry.get("typing_ticket") or None
-    if (not force and cached
-            and now - entry.get("typing_ticket_at", 0) < 540):
+    ticket_at = entry.get("typing_ticket_at", 0)
+    if (not force and cached and _valid_epoch(ticket_at, now)
+            and now - ticket_at < 540):
         return cached
     ctx = entry.get("context_token")
     if not ctx:
@@ -4400,21 +5317,17 @@ def _typing_ticket(to_user_id, token, force=False):
                {"ilink_user_id": to_user_id, "context_token": ctx,
                 "base_info": _base_info()},
                token=token, timeout=20)
-    if _getconfig_ok(data) and data.get("typing_ticket"):
-        entry["typing_ticket"] = data["typing_ticket"]
-        entry["typing_ticket_at"] = now
-        contacts[to_user_id] = entry
-        if _json_file_readable(CONTACTS_FILE):
-            save_contacts(contacts)
-        return entry["typing_ticket"]
+    if _getconfig_ok(data) and isinstance(data.get("typing_ticket"), str) \
+            and data["typing_ticket"]:
+        _merge_contacts(to_user_id,
+                        {"typing_ticket": data["typing_ticket"],
+                         "typing_ticket_at": now})
+        return data["typing_ticket"]
     # Failed or ticket-less config: keep the cached ticket as the
     # degraded fallback, but mark it stale so the next call retries
     # getConfig instead of trusting the cache for another TTL.
     if cached and entry.get("typing_ticket_at"):
-        entry["typing_ticket_at"] = 0
-        contacts[to_user_id] = entry
-        if _json_file_readable(CONTACTS_FILE):
-            save_contacts(contacts)
+        _merge_contacts(to_user_id, {"typing_ticket_at": 0})
     return cached
 
 
@@ -4443,7 +5356,7 @@ def cmd_typing(to_user_id, status_word):
                     "status": status,
                     "base_info": _base_info()},
                    token=token, timeout=20)
-        if data.get("ret", 0) != 0:
+        if _numeric_code(data.get("ret")) != 0:
             # ticket 可能已失效，强制刷新后重试一次；刷新仍无票据时
             # 直接报错，不要发一次必然失败的请求。
             ticket = _typing_ticket(to_user_id, token, force=True)
@@ -4455,7 +5368,7 @@ def cmd_typing(to_user_id, status_word):
                         "status": status,
                         "base_info": _base_info()},
                        token=token, timeout=20)
-            if data.get("ret", 0) != 0:
+            if _numeric_code(data.get("ret")) != 0:
                 print(f"TYPING_FAILED:{str(data)[:200]}")
                 return 1
     except Exception as e:
@@ -4477,7 +5390,7 @@ def _aes_ecb_encrypt(data: bytes, key: bytes) -> bytes:
 def _send_item_raw(to_user_id, context_token, item, token, client_id=None):
     """sendmessage 的通用封装：item 是任意 MessageItem（文本/图片/文件）。"""
     if client_id is None:
-        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+        client_id = _new_client_id()
     body = {
         "msg": {
             "from_user_id": "",
@@ -4503,7 +5416,7 @@ def _upload_media(to_user_id, data, media_type, token):
     from urllib.parse import quote
     key = os.urandom(16)
     aeskey_hex = key.hex()
-    filekey = "%032x" % random.getrandbits(128)
+    filekey = secrets.token_hex(16)
     ciphertext = _aes_ecb_encrypt(data, key)
     # 注意：getuploadurl 的 media_type 是另一套枚举（1=IMG, 2=VID, 3=FILE, 4=VOICE），
     # 与消息 item 类型（2=IMAGE, 4=FILE）不同，必须映射。
@@ -4563,11 +5476,80 @@ def _media_item(path, up, media_type, playtime_ms=0):
         return {"type": 5, "video_item": {"media": up["media"],
                                           "video_size": up["cipher_size"]}}
     # FILE
+    safe_name = re.sub(r"[\x00-\x1f\x7f]", "_",
+                       os.path.basename(path))[:200] or "file"
     return {"type": 4, "file_item": {"media": up["media"],
-                                     "file_name": os.path.basename(path),
+                                     "file_name": safe_name,
                                      "md5": up["md5"],
                                      "len": str(up["rawsize"])}}
 
+
+_IMAGE_SIGNATURES = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n",
+                     b"GIF87a", b"GIF89a")
+_VIDEO_BOX_TYPES = (b"ftyp", b"moov", b"mdat", b"free", b"skip",
+                    b"wide", b"pnot")
+
+
+def _media_signature_ok(data, media_type):
+    """Light magic-byte check for image/video sends: a text file sent
+    as send-image used to upload happily and render as a broken
+    image (or vanish). File/voice types are not checked. Only the
+    common signatures pass; anything else is refused with a hint to
+    use send-file, never auto-downgraded."""
+    if media_type == 2:
+        if data.startswith(_IMAGE_SIGNATURES):
+            return True
+        return len(data) >= 12 and data[:4] == b"RIFF" \
+            and data[8:12] == b"WEBP"
+    if media_type == 5:
+        if len(data) >= 12 and data[4:8] in _VIDEO_BOX_TYPES:
+            return True
+        return data.startswith(b"\x1aE\xdf\xa3")  # WebM/Matroska
+    return True
+
+
+def _read_send_file(path, media_type):
+    """(data, error_code): read a file for outbound media safely.
+    Regular files only (a FIFO used to bypass the size cap and block
+    forever, inside the ledger lock for keyed sends), size from
+    fstat, read capped at MEDIA_MAX_BYTES+1, empty refused, and
+    image/video signatures checked. error_code is a printable
+    MEDIA_* string or None."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as e:
+        return None, f"MEDIA_READ_ERROR:{e}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "MEDIA_NOT_REGULAR_FILE: refusing non-regular file"
+        if st.st_size > MEDIA_MAX_BYTES:
+            return None, (f"MEDIA_TOO_LARGE:{os.path.basename(path)} "
+                          f"exceeds {MEDIA_MAX_BYTES} bytes, refusing "
+                          "to read it fully into memory")
+        chunks, total = [], 0
+        while total <= MEDIA_MAX_BYTES:
+            chunk = os.read(fd, min(1024 * 1024,
+                                    MEDIA_MAX_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+    except OSError as e:
+        return None, f"MEDIA_READ_ERROR:{e}"
+    finally:
+        os.close(fd)
+    if len(data) > MEDIA_MAX_BYTES:
+        return None, (f"MEDIA_TOO_LARGE:{os.path.basename(path)} "
+                      f"exceeds {MEDIA_MAX_BYTES} bytes")
+    if not data:
+        return None, "MEDIA_EMPTY: refusing to send an empty file"
+    if not _media_signature_ok(data, media_type):
+        return None, ("MEDIA_TYPE_MISMATCH: content does not look like "
+                      f"{ITEM_TYPE_NAMES.get(media_type, 'media')}; "
+                      "use send-file/proactive-file instead")
+    return data, None
 
 @_keyed_send_locked
 def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, key=None):
@@ -4601,23 +5583,12 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
         if already_sent:
             print("SEND_ALREADY_SENT")
             return 0
-    try:
-        if os.path.getsize(path) > MEDIA_MAX_BYTES:
-            print(f"MEDIA_TOO_LARGE:{os.path.basename(path)} exceeds "
-                  f"{MEDIA_MAX_BYTES} bytes, refusing to read it fully "
-                  f"into memory")
-            return 1
-    except OSError as e:
-        print(f"MEDIA_READ_ERROR:{e}")
-        return 1
-    try:
-        with open(path, "rb") as f:
-            data = f.read()
-    except Exception as e:
-        print(f"MEDIA_READ_ERROR:{e}")
+    data, read_err = _read_send_file(path, media_type)
+    if read_err:
+        print(read_err)
         return 1
     if not key:
-        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
+        client_id = _new_client_id()
     try:
         up = _upload_media(to_user_id, data, media_type, token)
         item = _media_item(path, up, media_type, playtime_ms)
@@ -4632,7 +5603,9 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
     outcome = _classify_send_response(data_resp, require_message_id=True)
     _audit_send("media", to_user_id, client_id,
                 "ok" if outcome == "ok" else "app_error",
-                elapsed_ms=int((time.time() - t0) * 1000))
+                elapsed_ms=int((time.time() - t0) * 1000),
+                media_type=ITEM_TYPE_NAMES.get(media_type, "file"),
+                size_bytes=len(data))
     if outcome == "token_expired":
         return _report_token_status()
     if outcome != "ok":
@@ -4702,19 +5675,12 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
         print("NO_CONTEXT_TOKEN")
         return 1
     if not key:
-        client_id = f"muse-wechat-{random.randint(0, 0xFFFFFFFF):08x}"
-    try:
-        if os.path.getsize(path) > MEDIA_MAX_BYTES:
-            print(f"MEDIA_TOO_LARGE:{os.path.basename(path)} exceeds "
-                  f"{MEDIA_MAX_BYTES} bytes, refusing to read it fully "
-                  f"into memory")
-            return 1
-    except OSError as e:
-        print(f"MEDIA_READ_ERROR:{e}")
+        client_id = _new_client_id()
+    data, read_err = _read_send_file(path, media_type)
+    if read_err:
+        print(read_err)
         return 1
     try:
-        with open(path, "rb") as f:
-            data = f.read()
         up = _upload_media(to_user_id, data, media_type, token)
         item = _media_item(path, up, media_type, playtime_ms)
         t0 = time.time()
@@ -4727,7 +5693,9 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     outcome = _classify_send_response(data_resp, require_message_id=True)
     _audit_send("media", to_user_id, client_id,
                 "ok" if outcome == "ok" else "app_error",
-                elapsed_ms=int((time.time() - t0) * 1000), attempt=1)
+                elapsed_ms=int((time.time() - t0) * 1000), attempt=1,
+                media_type=ITEM_TYPE_NAMES.get(media_type, "file"),
+                size_bytes=len(data))
     if outcome == "token_expired":
         return _report_token_status()
     if outcome != "ok":
@@ -4743,7 +5711,9 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
         outcome = _classify_send_response(data_resp, require_message_id=True)
         _audit_send("media", to_user_id, client_id,
                     "ok" if outcome == "ok" else "app_error",
-                    elapsed_ms=int((time.time() - t0) * 1000), attempt=2)
+                    elapsed_ms=int((time.time() - t0) * 1000), attempt=2,
+                    media_type=ITEM_TYPE_NAMES.get(media_type, "file"),
+                    size_bytes=len(data))
         if outcome == "token_expired":
             return _report_token_status()
         if outcome != "ok":
@@ -4908,20 +5878,24 @@ def _cryptography_status():
 
 # Shared-context snapshot freshness (design C6): health reports the
 # snapshot's version and age, and warns when it has not been refreshed
-# for over 12 hours — otherwise a silently dead generator is invisible.
+# for over 6 hours (the worker's own use threshold) — otherwise a
+# silently dead generator is invisible while already unusable.
 # Missing is only a line, not a warning: a deploy without the snapshot
 # generator is a valid state, and the Worker silently skips a missing
 # snapshot anyway. A present-but-unreadable header is a warning: the
 # file exists, so something is wrong with it.
-SNAPSHOT_STALE_SECONDS = 12 * 3600
+SNAPSHOT_STALE_SECONDS = 6 * 3600
 
 
 def _shared_context_snapshot_status(state_dir, now):
     """(line, warning): one health line for the shared-context snapshot
-    plus a warning string (or None). Never raises."""
+    plus a warning string (or None). Never raises. Only the header
+    block (leading key: value lines) is parsed, so an updated_at:
+    line in the body cannot fake freshness; naive or future
+    timestamps warn instead of reading as fresh."""
     path = os.path.join(state_dir, "shared-context.md")
     try:
-        with open(path) as f:
+        with open(path, errors="replace") as f:
             header = f.read(4096)
     except FileNotFoundError:
         return ("snapshot: missing (shared-context.md not found)", None)
@@ -4931,27 +5905,38 @@ def _shared_context_snapshot_status(state_dir, now):
     version = None
     updated_at = None
     for ln in header.splitlines():
-        if ln.startswith("version:"):
-            version = ln.split(":", 1)[1].strip()
-        elif ln.startswith("updated_at:"):
-            updated_at = ln.split(":", 1)[1].strip()
+        m = re.match(r"^(version|updated_at):\s*(.*)$", ln)
+        if not m:
+            break  # header block ended
+        if m.group(1) == "version" and version is None:
+            version = m.group(2).strip()[:32]
+        elif m.group(1) == "updated_at" and updated_at is None:
+            updated_at = m.group(2).strip()
     if not updated_at:
         return ("snapshot: unreadable (no updated_at in header)",
                 "shared-context snapshot header has no usable updated_at")
     try:
-        ts = datetime.fromisoformat(
-            updated_at.replace("Z", "+00:00")).timestamp()
+        parsed = datetime.fromisoformat(updated_at.replace("Z", "+00:00"))
     except ValueError:
         return ("snapshot: unreadable (updated_at is not ISO-8601)",
                 "shared-context snapshot updated_at is not parseable: "
                 f"{updated_at[:40]}")
+    if parsed.tzinfo is None:
+        return ("snapshot: unreadable (updated_at has no timezone)",
+                "shared-context snapshot updated_at lacks a timezone; "
+                "the generator must write offset-aware ISO-8601")
+    ts = parsed.timestamp()
+    if ts > now + 3600:
+        return ("snapshot: unreadable (updated_at is in the future)",
+                "shared-context snapshot updated_at is in the future; "
+                "the generator clock or format is wrong")
     age = max(0, now - int(ts))
     ver = f"v{version}" if version else "unversioned"
     line = f"snapshot: {ver}, {_fmt_age(age)} old"
     if age > SNAPSHOT_STALE_SECONDS:
         return (line,
                 "shared-context snapshot is stale: last updated "
-                f"{_fmt_age(age)} ago (> 12h) — the generator may have stopped")
+                f"{_fmt_age(age)} ago (> 6h) — the generator may have stopped")
     return (line, None)
 
 
@@ -4961,7 +5946,10 @@ def cmd_health(offline=False):
     now = int(time.time())
     lines, warnings, problems = [], [], []
     lines.append(f"version: v{VERSION}")
-    s = load_session()
+    lines.append(f"data dir: {BRIDGE}")
+    s, session_problems = _load_session_checked()
+    for problem in session_problems:
+        warnings.append(problem)
     token = s.get("bot_token")
     if not token:
         problems.append("not logged in: no bot_token in session, QR login needed")
@@ -4970,12 +5958,19 @@ def cmd_health(offline=False):
     else:
         lines.append("auth: logged in (login time unknown)")
 
+    owners_early, _op = _owner_file_status()
     owner = None
     try:
         with open(os.path.join(BRIDGE, "owner.json")) as f:
-            owner = json.load(f).get("owner_id")
+            raw_owner = json.load(f)
+        if isinstance(raw_owner, dict):
+            primary = raw_owner.get("owner_id")
+            if isinstance(primary, str) and primary in owners_early:
+                owner = primary
     except Exception:
         pass
+    if owner is None and owners_early:
+        owner = sorted(owners_early)[0]
 
     # Live probe: getconfig for a typing ticket — no side effects, does not
     # touch the message cursor.
@@ -4983,6 +5978,9 @@ def cmd_health(offline=False):
         ctx = (load_contacts().get(owner) or {}).get("context_token") if owner else None
         if not ctx:
             lines.append("probe: skipped (no cached owner context_token)")
+            warnings.append(
+                "token not probed: no cached owner context_token; "
+                "send the bot a message to refresh it")
         else:
             try:
                 data = api("POST", "ilink/bot/getconfig",
@@ -4994,7 +5992,14 @@ def cmd_health(offline=False):
                 elif _is_session_pause(data):
                     problems.append("token expired (getconfig -14), re-scan needed")
                 else:
-                    warnings.append(f"probe result unclear: {str(data)[:80]}")
+                    # Never echo the whole response: it may carry
+                    # token-shaped fields into pasted health output.
+                    warnings.append(
+                        "probe result unclear: "
+                        f"ret={_numeric_code(data.get('ret'))} "
+                        f"errcode={_numeric_code(data.get('errcode'))} "
+                        f"code={_numeric_code(data.get('code'))} "
+                        f"errmsg={_single_line(data.get('errmsg', ''), 60)}")
             except Exception as e:
                 warnings.append(f"probe failed (network?): {type(e).__name__}")
     elif token:
@@ -5064,13 +6069,19 @@ def cmd_health(offline=False):
     if snap_warn:
         warnings.append(snap_warn)
 
-    try:
-        lines.append(f"dedupe: {len(load_seen())} message ids recorded")
-    except Exception:
-        pass
+    seen_ids, seen_corrupt = _load_seen_checked()
+    lines.append(f"dedupe: {len(seen_ids)} message ids recorded")
+    if seen_corrupt:
+        warnings.append(
+            "seen_ids.json is corrupt/wrong-shaped; dedupe history "
+            "is not being trusted or overwritten until inspected")
 
     owners, owner_problem = _owner_file_status()
     lines.append(f"owners: {len(owners)} allowlisted")
+    if not owners and not owner_problem:
+        warnings.append(
+            "no owner bound yet: run `ilink.py bind` (poll denies "
+            "everyone until then)")
     if owner_problem:
         warnings.append(
             f"{owner_problem} — allowlist is empty, everyone is denied "
@@ -5134,6 +6145,91 @@ def cmd_health(offline=False):
             f"{SEND_LEDGER_FILE} — keyed sends abort until it is "
             "inspected or moved away")
 
+    contacts, contacts_bad = _load_contacts_checked()
+    ctx_age = None
+    if owner and (contacts.get(owner) or {}).get("updated_at"):
+        ctx_age = now - contacts[owner]["updated_at"]
+    lines.append(
+        f"contacts: {len(contacts)} entr"
+        f"{'y' if len(contacts) == 1 else 'ies'}"
+        + (f", owner context_token {_fmt_age(ctx_age)} old"
+           if ctx_age is not None else "")
+        + (f", {contacts_bad} bad field(s)/entr(ies) ignored"
+           if contacts_bad else ""))
+    if contacts_bad:
+        warnings.append(
+            "contacts.json holds wrong-shaped entries/fields "
+            "(ignored; inspect or let poll rebuild them)")
+    pending_echo = _load_delivery_pending()
+    if pending_echo:
+        oldest_echo = now - min(e["at"] for e in pending_echo.values())
+        lines.append(f"delivery: {len(pending_echo)} awaiting echo, "
+                     f"oldest {_fmt_age(oldest_echo)}")
+        if oldest_echo > DELIVERY_ECHO_TIMEOUT:
+            warnings.append(
+                "delivery echo overdue: a sent message has had no "
+                f"echo for {_fmt_age(oldest_echo)} (see no_echo "
+                "audit rows)")
+    else:
+        lines.append("delivery: nothing awaiting echo")
+    try:
+        quote = _load_quote_cache()
+        quote_bytes = os.path.getsize(QUOTE_CACHE_FILE)
+        lines.append(f"quote cache: {len(quote['by_id'])} entries, "
+                     f"{quote_bytes} bytes")
+    except FileNotFoundError:
+        lines.append("quote cache: 0 entries, 0 bytes")
+    except Exception:
+        pass
+    bind_state = load_bind_state()
+    if bind_state:
+        sent_n = bind_state.get("welcome_sent")
+        claimed = bind_state.get("claimed_at")
+        age_txt = (f", claimed {_fmt_age(now - claimed)} ago"
+                   if _is_number(claimed) else "")
+        lines.append(f"bind: welcome pending "
+                     f"({sent_n if isinstance(sent_n, int) else '?'}/"
+                     f"{len(WELCOME_MESSAGES)} sent{age_txt})")
+        warnings.append(
+            "owner binding welcome is incomplete; re-run "
+            "`ilink.py bind` to resume it")
+    # Watchdog maintenance flag + stale-token marker + tmp residue:
+    # silent-by-design states must still be visible here.
+    flag = os.path.join(state_dir, "ilink-watchdog-off")
+    if os.path.exists(flag):
+        try:
+            flag_age = now - int(os.stat(flag).st_mtime)
+        except OSError:
+            flag_age = 0
+        lines.append(f"watchdog: DISABLED by maintenance flag "
+                     f"({_fmt_age(flag_age)} old)")
+        if flag_age > 86400:
+            warnings.append(
+                "watchdog maintenance flag is over 24h old; remove "
+                "ilink-watchdog-off if the bridge is back")
+    try:
+        with open(TOKEN_STALE_FILE) as f:
+            stale_first = json.load(f).get("first_seen")
+        if _valid_epoch(stale_first, now):
+            lines.append(f"token: stale backoff for "
+                         f"{_fmt_age(now - int(stale_first))}")
+    except Exception:
+        pass
+    try:
+        tmp_files = [n for n in os.listdir(BRIDGE) if ".tmp-" in n]
+        if tmp_files:
+            oldest_tmp = max(
+                now - int(os.stat(os.path.join(BRIDGE, n)).st_mtime)
+                for n in tmp_files)
+            lines.append(f"tmp residue: {len(tmp_files)} file(s), "
+                         f"oldest {_fmt_age(oldest_tmp)}")
+            if oldest_tmp > 3600:
+                warnings.append(
+                    "old .tmp- residue in the data dir; inspect and "
+                    "remove it (interrupted writes)")
+    except OSError:
+        pass
+
     poll_log = os.path.join(BRIDGE, "poll.log")
     if os.path.exists(poll_log):
         try:
@@ -5147,7 +6243,12 @@ def cmd_health(offline=False):
                         f.read().decode("utf-8", "replace").splitlines()
                         if ln.strip()]
             if tail:
-                lines.append(f"poll: last error {tail[-1][:90]}")
+                try:
+                    log_age = now - int(os.stat(poll_log).st_mtime)
+                    age_txt = f" ({_fmt_age(log_age)} ago)"
+                except OSError:
+                    age_txt = ""
+                lines.append(f"poll: last log{age_txt} {tail[-1][:90]}")
         except Exception:
             pass
 
@@ -5239,7 +6340,10 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
                 elif _is_session_pause(data):
                     _check("login", "FAIL", "token expired (getconfig -14)")
                 else:
-                    _check("login", "FAIL", f"probe unclear: {str(data)[:80]}")
+                    _check("login", "FAIL",
+                           "probe unclear: "
+                           f"ret={_numeric_code(data.get('ret'))} "
+                           f"errmsg={_single_line(data.get('errmsg', ''), 60)}")
 
     # -- receive: local readiness of the inbound path (dirs writable,
     # session parses). The live poll loop is exercised by the hook
@@ -5268,21 +6372,40 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
     # the swallowed last line as the failure detail when present.
     def _run_leg(func, *args):
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            code = func(*args)
+        try:
+            with contextlib.redirect_stdout(buf):
+                code = func(*args)
+        except Exception as e:
+            return 1, f"leg error: {type(e).__name__}"
         out = buf.getvalue().strip().splitlines()
         return code, (out[-1][:80] if out else f"exited {code}")
 
+    # -- ledger: a corrupt ledger fail-closes every keyed send, so it
+    # is a chain failure here, not health's warning.
+    try:
+        book = _load_send_ledger()
+    except LedgerCorrupt as e:
+        _check("ledger", "FAIL", f"ledger corrupt: {e}")
+    except Exception as e:
+        _check("ledger", "FAIL", f"ledger unreadable: {type(e).__name__}")
+    else:
+        _check("ledger", "PASS", f"{len(book)} entries")
+
+    ledger_ok = all(st != "FAIL" for n, st, _d in results
+                    if n == "ledger")
     if no_send:
         _check("send", "SKIP", "--no-send")
         _check("media", "SKIP", "--no-send")
+    elif not ledger_ok:
+        _check("send", "SKIP", "ledger corrupt; fix it before sending")
+        _check("media", "SKIP", "ledger corrupt")
     elif not target:
         _check("send", "FAIL", "no owner configured (bind first)")
         _check("media", "SKIP", "no target to send to")
     else:
         code, detail = _run_leg(cmd_proactive, target, _SMOKE_TEXT)
         if code == 0:
-            _check("send", "PASS", f"PROACTIVE_OK to {target}")
+            _check("send", "PASS", "PROACTIVE_OK")
         else:
             _check("send", "FAIL", detail)
         tmp_path = None
@@ -5301,17 +6424,6 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
             if tmp_path:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp_path)
-
-    # -- ledger: a corrupt ledger fail-closes every keyed send, so it
-    # is a chain failure here, not health's warning.
-    try:
-        book = _load_send_ledger()
-    except LedgerCorrupt as e:
-        _check("ledger", "FAIL", f"ledger corrupt: {e}")
-    except Exception as e:
-        _check("ledger", "FAIL", f"ledger unreadable: {type(e).__name__}")
-    else:
-        _check("ledger", "PASS", f"{len(book)} entries")
 
     for name, status, detail in results:
         print(f"SMOKE {name}: {status}" + (f" ({detail})" if detail else ""))
@@ -5345,7 +6457,16 @@ def cmd_watchdog(max_age_mins=WATCHDOG_MAX_AGE_MINS):
     ilink-watchdog-off silences everything — touch it while the
     bridge is intentionally stopped, remove it after. Exit 0 when
     fresh, recovered or disabled; 1 when stale."""
+    if not isinstance(max_age_mins, int) or isinstance(max_age_mins, bool) \
+            or max_age_mins < 1:
+        print("usage: ilink.py watchdog [--max-age-mins N>=1]",
+              file=sys.stderr)
+        return 2
     state_dir = _hook_state_dir()
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+    except OSError:
+        pass
     if os.path.exists(os.path.join(state_dir, "ilink-watchdog-off")):
         print("WATCHDOG_DISABLED")
         return 0
@@ -5367,15 +6488,28 @@ def cmd_watchdog(max_age_mins=WATCHDOG_MAX_AGE_MINS):
             _atomic_write(state_path,
                           lambda f: json.dump({"alerted": value}, f),
                           mode=None)
+            return True
         except Exception:
-            pass
+            return False
 
+    if age is not None and age < -300:
+        # Future heartbeat (clock rollback): age would stay negative
+        # and the watchdog would never fire. Treat as stale.
+        detail = "heartbeat timestamp is in the future"
+        if not alerted:
+            ok = _set_alerted(True)
+            print(f"WATCHDOG_ALERT:{detail}"
+                  + ("" if ok else " (state unwritable)"))
+        else:
+            print(f"WATCHDOG_STALE:{detail}")
+        return 1
     if age is None or age > max_age_mins * 60:
         detail = ("no heartbeat yet" if age is None
                   else f"heartbeat {_fmt_age(age)} old")
         if not alerted:
-            _set_alerted(True)
-            print(f"WATCHDOG_ALERT:{detail}")
+            ok = _set_alerted(True)
+            print(f"WATCHDOG_ALERT:{detail}"
+                  + ("" if ok else " (state unwritable)"))
         else:
             print(f"WATCHDOG_STALE:{detail}")
         return 1
@@ -5535,13 +6669,16 @@ def cmd_rollback(hook_dir=None, script_path=None):
         if os.path.exists(target):
             _copy_file(target,
                        target + f".bak-pre-rollback-{int(time.time())}")
-        tmp = target + f".tmp-rollback-{os.getpid()}"
+        tmp = target + f".tmp-rollback-{os.getpid()}-{secrets.token_hex(4)}"
         try:
             mode = os.stat(target).st_mode & 0o777
         except OSError:
             mode = 0o644
-        with open(tmp, "w") as f:
-            f.write(content)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        try:
+            os.write(fd, content.encode("utf-8"))
+        finally:
+            os.close(fd)
         os.chmod(tmp, mode)
         os.replace(tmp, target)
     # Best-effort health check of the restored script: it proves the
@@ -5584,66 +6721,105 @@ def cmd_stats():
         today_start = 0
     out = ["STATS", f"version: v{VERSION}"]
     user_n = bot_n = 0
+    chatlog_re = re.compile(
+        r"^\[" + re.escape(today) + r" \d{2}:\d{2}\] (用户|我)：")
     try:
-        with open(os.path.join(BRIDGE, "chatlog.md")) as f:
+        with open(os.path.join(BRIDGE, "chatlog.md"),
+                  errors="replace") as f:
             for line in f:
-                if line.startswith(f"[{today}"):
-                    if "] 用户：" in line:
+                m = chatlog_re.match(line)
+                if m:
+                    if m.group(1) == "用户":
                         user_n += 1
-                    elif "] 我：" in line:
+                    else:
                         bot_n += 1
     except OSError:
         pass
     out.append(f"chatlog today: {user_n} user / {bot_n} bot lines")
-    ok_n = fail_n = 0
+    ok_n = fail_n = refused_n = no_echo_n = other_n = 0
+    now_ts = int(time.time())
     try:
-        with open(SEND_AUDIT_FILE) as f:
+        with open(SEND_AUDIT_FILE, errors="replace") as f:
             for line in f:
                 try:
                     entry = json.loads(line)
-                    if int(entry.get("ts", 0) or 0) < today_start:
+                    if not isinstance(entry, dict):
                         continue
-                    if entry.get("result") == "ok":
+                    ts = entry.get("ts")
+                    if not _is_number(ts) or ts < today_start \
+                            or ts > now_ts + 300:
+                        continue
+                    result = entry.get("result")
+                    if result == "ok":
                         ok_n += 1
-                    else:
+                    elif result in ("app_error", "exception", "error"):
                         fail_n += 1
-                except (ValueError, AttributeError, TypeError):
-                    # A corrupt audit line (non-numeric ts, a JSON
-                    # array instead of an object, ...) must never
-                    # crash stats: skip it and keep counting.
+                    elif result == "refused":
+                        refused_n += 1
+                    elif result in ("no_echo", "echo_pruned"):
+                        no_echo_n += 1
+                    else:
+                        other_n += 1
+                except (ValueError, AttributeError, TypeError,
+                        OverflowError):
                     continue
     except OSError:
         pass
     out.append(f"sends today: {ok_n} ok / {fail_n} failed")
+    out.append(f"audit events today: refused={refused_n} "
+               f"no_echo={no_echo_n} other={other_n} "
+               f"(audit keeps last {SEND_AUDIT_CAP} lines)")
+    out.append(f"delivery: {len(_load_delivery_pending())} "
+               "awaiting echo")
     try:
-        out.append(f"ledger: {len(_load_send_ledger())} entries")
+        book = _load_send_ledger()
+        fresh = sum(1 for e in book.values()
+                    if _ledger_entry_is_fresh(e))
+        out.append(f"ledger: {fresh} entries"
+                   + (f" (+{len(book) - fresh} expired unpruned)"
+                      if len(book) != fresh else ""))
     except LedgerCorrupt:
         out.append("ledger: CORRUPT (fail-closed, see health)")
     except Exception:
         out.append("ledger: unreadable")
     try:
         cache = _load_quote_cache()
+        try:
+            quote_bytes = os.path.getsize(QUOTE_CACHE_FILE)
+        except OSError:
+            quote_bytes = 0
         out.append(f"quote cache: {len(cache['by_id'])} entries, "
-                   f"{len(cache['by_svr'])} svr mappings")
+                   f"{len(cache['by_svr'])} svr mappings, "
+                   f"{quote_bytes} bytes")
     except Exception:
         out.append("quote cache: unreadable")
+    if os.path.exists(MEDIA_DIR) and not os.path.isdir(MEDIA_DIR):
+        out.append("media: path exists but is not a directory")
+    else:
+        try:
+            names = os.listdir(MEDIA_DIR)
+            total = 0
+            file_n = 0
+            for name in names:
+                path = os.path.join(MEDIA_DIR, name)
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    file_n += 1
+                    total += st.st_size
+            out.append(f"media: {file_n} file(s), "
+                       f"{total / (1024 * 1024):.1f} MB")
+        except OSError:
+            out.append("media: no dir yet")
     try:
-        names = os.listdir(MEDIA_DIR)
-        total = 0
-        for name in names:
-            try:
-                total += os.path.getsize(os.path.join(MEDIA_DIR, name))
-            except OSError:
-                pass
-        out.append(f"media: {len(names)} file(s), "
-                   f"{total / (1024 * 1024):.1f} MB")
-    except OSError:
-        out.append("media: no dir yet")
-    try:
-        sess = load_session()
-        if sess and sess.get("login_at"):
+        sess, sess_problems = _load_session_checked()
+        if sess_problems:
+            out.append("session: " + "; ".join(sess_problems))
+        elif sess and sess.get("login_at"):
             out.append("session: logged in "
-                       f"({_fmt_age(int(time.time()) - int(sess['login_at']))} ago)")
+                       f"({_fmt_age(int(time.time()) - sess['login_at'])} ago)")
         elif sess:
             out.append("session: present (no login_at)")
         else:
@@ -5704,7 +6880,11 @@ def cmd_preflight():
     _dep_version, dep_ok, dep_detail = _cryptography_status()
     _check("cryptography", dep_ok, dep_detail)
     try:
-        urllib.request.urlopen(BASE_URL, timeout=8)
+        req = urllib.request.Request(BASE_URL)
+        with _wechat_urlopen(req, timeout=8,
+                             same_host_redirect=True) as resp:
+            _read_capped(resp, 4096,
+                         deadline=time.monotonic() + 15)
         _check("network", True, "ilinkai reachable")
     except urllib.error.HTTPError:
         _check("network", True, "ilinkai answered (HTTP error status)")
@@ -5726,17 +6906,31 @@ def cmd_preflight():
 
 
 def _pop_key(args):
-    """Extract a trailing '--key <id>' pair from an argv tail.
-    Returns (key_or_None, remaining_args). A '--key' with no following
-    value is ignored rather than crashing."""
-    rest = list(args)
+    """Extract '--key <id>' from an argv tail, strictly.
+
+    Returns (key_or_None, remaining_args, error). A '--key' with no
+    value, a duplicate '--key', or an empty key is an error: the
+    idempotency key is a safety device and must never silently
+    degrade to a keyless (duplicable) send."""
+    rest = []
     key = None
-    if "--key" in rest:
-        i = rest.index("--key")
-        if i + 1 < len(rest):
-            key = rest[i + 1]
-            del rest[i:i + 2]
-    return key, rest
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--key":
+            if key is not None or i + 1 >= len(args) or not args[i + 1]:
+                return None, [], True
+            key = args[i + 1]
+            i += 2
+        elif arg.startswith("--key="):
+            if key is not None or not arg.split("=", 1)[1]:
+                return None, [], True
+            key = arg.split("=", 1)[1]
+            i += 1
+        else:
+            rest.append(arg)
+            i += 1
+    return key, rest, False
 
 
 def _int_arg(value, usage):
@@ -5758,108 +6952,168 @@ def _need(argv, n, usage):
     return True
 
 
+def _usage(usage):
+    print(f"usage: {usage}", file=sys.stderr)
+    return 2
+
+
+def _parse_opts(args, flag_opts=(), value_opts=()):
+    """Strict option parsing for a command tail.
+
+    Returns (positionals, opts, error). Unknown flags, missing
+    values and duplicates are errors: a mistyped safety switch
+    (--no-sned, --dry-rn, --offlin) must never silently fall back
+    to the unprotected default, and extra positionals must never
+    be silently dropped (unquoted multi-word text truncation)."""
+    pos, opts = [], {}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        name, eq, val = arg.partition("=")
+        if arg.startswith("--") and name in flag_opts and not eq:
+            if name in opts:
+                return [], {}, True
+            opts[name] = True
+            i += 1
+        elif arg.startswith("--") and name in value_opts:
+            if name in opts:
+                return [], {}, True
+            if eq:
+                if not val:
+                    return [], {}, True
+                opts[name] = val
+                i += 1
+            elif i + 1 < len(args):
+                opts[name] = args[i + 1]
+                i += 2
+            else:
+                return [], {}, True
+        elif arg.startswith("--"):
+            return [], {}, True
+        else:
+            pos.append(arg)
+            i += 1
+    return pos, opts, False
+
+
 def main(argv):
     """CLI dispatch. Returns an exit code (does not call sys.exit itself,
-    so tests can call it directly)."""
+    so tests can call it directly). Parsing is strict for every
+    command: unknown flags / extra positionals / missing option
+    values are usage errors (exit 2) and nothing runs."""
     cmd = argv[1] if len(argv) > 1 else ""
+    args = argv[2:]
+
+    def no_args(usage, fn):
+        pos, _opts, err = _parse_opts(args)
+        if err or pos:
+            return _usage(usage)
+        return fn()
+
     if cmd == "qrcode":
-        cmd_qrcode()
-        return 0
+        return no_args("ilink.py qrcode", cmd_qrcode)
     if cmd == "login":
         usage = ("ilink.py login <qrcode> [wait_secs] "
                  "[--verify-code <PIN>]")
         if not _need(argv, 3, usage):
             return 2
+        pos, opts, err = _parse_opts(argv[3:],
+                                     value_opts=("--verify-code",))
+        if err or len(pos) > 1:
+            return _usage(usage)
         wait = 300
-        verify_code = None
-        args = argv[3:]
-        i = 0
-        while i < len(args):
-            arg = args[i]
-            if arg == "--verify-code" and i + 1 < len(args):
-                verify_code = args[i + 1]
-                i += 2
-            elif arg.startswith("--verify-code="):
-                verify_code = arg.split("=", 1)[1]
-                i += 1
-            elif arg.isdigit():
-                wait = _int_arg(arg, usage)
-                if wait is None:
-                    return 2
-                i += 1
-            else:
-                print(f"usage: {usage}", file=sys.stderr)
+        if pos:
+            if not pos[0].isdigit():
+                return _usage(usage)
+            wait = _int_arg(pos[0], usage)
+            if wait is None:
                 return 2
-        return cmd_login(argv[2], wait, verify_code=verify_code)
+        return cmd_login(argv[2], wait,
+                         verify_code=opts.get("--verify-code"))
     if cmd == "bind":
-        if len(argv) > 2:
-            secs = _int_arg(argv[2], "ilink.py bind [seconds]")
-            if secs is None:
-                return 2
-        else:
-            secs = BIND_DEFAULT_SECONDS
+        usage = "ilink.py bind [seconds]"
+        pos, _opts, err = _parse_opts(args)
+        if err or len(pos) > 1:
+            return _usage(usage)
+        secs = BIND_DEFAULT_SECONDS
+        if pos:
+            secs = _int_arg(pos[0], usage)
+            if secs is None or secs < 0:
+                return _usage(usage)
         return cmd_bind(secs)
     if cmd == "unknown-senders":
-        if len(argv) > 2 and argv[2] == "list":
+        usage = "ilink.py unknown-senders list|reject <id>"
+        pos, _opts, err = _parse_opts(args)
+        if err:
+            return _usage(usage)
+        if pos == ["list"]:
             return cmd_unknown_senders("list")
-        if len(argv) > 3 and argv[2] == "reject":
-            return cmd_unknown_senders("reject", argv[3])
-        print("usage: ilink.py unknown-senders list|reject <id>",
-              file=sys.stderr)
-        return 2
+        if len(pos) == 2 and pos[0] == "reject":
+            return cmd_unknown_senders("reject", pos[1])
+        return _usage(usage)
     if cmd == "owner-baseline":
-        return cmd_owner_baseline()
+        return no_args("ilink.py owner-baseline", cmd_owner_baseline)
     if cmd == "poll":
-        return cmd_poll()
+        return no_args("ilink.py poll", cmd_poll)
     if cmd == "commit":
-        return cmd_commit()
+        return no_args("ilink.py commit", cmd_commit)
     if cmd == "download-worker":
-        if not _need(argv, 3, "ilink.py download-worker <task_id>"):
-            return 2
-        return cmd_download_worker(argv[2])
+        usage = "ilink.py download-worker <task_id>"
+        pos, _o, err = _parse_opts(args)
+        if err or len(pos) != 1:
+            return _usage(usage)
+        return cmd_download_worker(pos[0])
     if cmd == "queue-merge-processing":
-        if not _need(argv, 4, "ilink.py queue-merge-processing "
-                              "<pending_path> <processing_path>"):
-            return 2
-        return cmd_queue_merge_processing(argv[2], argv[3])
+        usage = ("ilink.py queue-merge-processing "
+                 "<pending_path> <processing_path>")
+        pos, _o, err = _parse_opts(args)
+        if err or len(pos) != 2:
+            return _usage(usage)
+        return cmd_queue_merge_processing(pos[0], pos[1])
     if cmd == "download-done-merge":
-        if not _need(argv, 3, "ilink.py download-done-merge <pending_path>"):
-            return 2
-        return cmd_download_done_merge(argv[2])
+        usage = "ilink.py download-done-merge <pending_path>"
+        pos, _o, err = _parse_opts(args)
+        if err or len(pos) != 1:
+            return _usage(usage)
+        return cmd_download_done_merge(pos[0])
     if cmd == "health":
-        return cmd_health(offline="--offline" in argv)
+        usage = "ilink.py health [--offline]"
+        pos, opts, err = _parse_opts(args, flag_opts=("--offline",))
+        if err or pos:
+            return _usage(usage)
+        return cmd_health(offline=bool(opts.get("--offline")))
     if cmd == "smoke-test":
-        no_send = "--no-send" in argv
-        to = None
-        args = [a for a in argv[2:] if a != "--no-send"]
-        for i, a in enumerate(args):
-            if a == "--to" and i + 1 < len(args):
-                to = args[i + 1]
-        return cmd_smoke_test(no_send=no_send, to_user_id=to)
+        usage = "ilink.py smoke-test [--no-send] [--to <owner>]"
+        pos, opts, err = _parse_opts(args, flag_opts=("--no-send",),
+                                     value_opts=("--to",))
+        if err or pos:
+            return _usage(usage)
+        return cmd_smoke_test(no_send=bool(opts.get("--no-send")),
+                              to_user_id=opts.get("--to"))
     if cmd == "watchdog":
+        usage = "ilink.py watchdog [--max-age-mins N>=1]"
+        pos, opts, err = _parse_opts(args,
+                                     value_opts=("--max-age-mins",))
+        if err or pos:
+            return _usage(usage)
         age = WATCHDOG_MAX_AGE_MINS
-        args = argv[2:]
-        for i, a in enumerate(args):
-            if a == "--max-age-mins" and i + 1 < len(args):
-                parsed = _int_arg(args[i + 1],
-                                  "ilink.py watchdog [--max-age-mins N]")
-                if parsed is None:
-                    return 2
-                age = parsed
+        if "--max-age-mins" in opts:
+            age = _int_arg(opts["--max-age-mins"], usage)
+            if age is None or age < 1:
+                return _usage(usage)
         return cmd_watchdog(age)
     if cmd == "rotate-chatlog":
-        return cmd_rotate_chatlog()
+        return no_args("ilink.py rotate-chatlog", cmd_rotate_chatlog)
     if cmd == "rollback":
-        hook_dir = None
-        args = argv[2:]
-        for i, a in enumerate(args):
-            if a == "--hook-dir" and i + 1 < len(args):
-                hook_dir = args[i + 1]
-        return cmd_rollback(hook_dir=hook_dir)
+        usage = "ilink.py rollback [--hook-dir <dir>]"
+        pos, opts, err = _parse_opts(args, value_opts=("--hook-dir",))
+        if err or pos:
+            return _usage(usage)
+        return cmd_rollback(hook_dir=opts.get("--hook-dir"))
     if cmd == "stats":
-        return cmd_stats()
+        return no_args("ilink.py stats", cmd_stats)
     if cmd == "preflight":
-        return cmd_preflight()
+        return no_args("ilink.py preflight", cmd_preflight)
     if cmd == "prune-media":
         # Strict parsing: this command deletes files, so an unknown
         # flag, a missing value, or an out-of-range number must be a
@@ -5867,102 +7121,120 @@ def main(argv):
         # fall-back to defaults.
         usage = ("ilink.py prune-media [--max-age-days N>=1] "
                  "[--max-total-mb N>=1] [--dry-run]")
-        dry_run = False
+        pos, opts, err = _parse_opts(
+            args, flag_opts=("--dry-run",),
+            value_opts=("--max-age-days", "--max-total-mb"))
+        if err or pos:
+            return _usage(usage)
         age = MEDIA_PRUNE_MAX_AGE_DAYS
         total_mb = MEDIA_PRUNE_MAX_TOTAL_BYTES // (1024 * 1024)
-        args = argv[2:]
-        i = 0
-        while i < len(args):
-            arg = args[i]
-            if arg == "--dry-run":
-                dry_run = True
-                i += 1
-            elif arg in ("--max-age-days", "--max-total-mb"):
-                if i + 1 >= len(args):
-                    print(f"usage: {usage}", file=sys.stderr)
-                    return 2
-                parsed = _int_arg(args[i + 1], usage)
-                if parsed is None or parsed < 1:
-                    print(f"usage: {usage}", file=sys.stderr)
-                    return 2
-                if arg == "--max-age-days":
-                    age = parsed
-                else:
-                    total_mb = parsed
-                i += 2
-            else:
-                print(f"usage: {usage}", file=sys.stderr)
-                return 2
-        return cmd_prune_media(age, total_mb * 1024 * 1024, dry_run)
+        if "--max-age-days" in opts:
+            age = _int_arg(opts["--max-age-days"], usage)
+            if age is None or age < 1:
+                return _usage(usage)
+        if "--max-total-mb" in opts:
+            total_mb = _int_arg(opts["--max-total-mb"], usage)
+            if total_mb is None or total_mb < 1:
+                return _usage(usage)
+        return cmd_prune_media(age, total_mb * 1024 * 1024,
+                               bool(opts.get("--dry-run")))
     if cmd == "version-check":
-        return cmd_version_check(notify="--notify" in argv)
+        usage = "ilink.py version-check [--notify]"
+        pos, opts, err = _parse_opts(args, flag_opts=("--notify",))
+        if err or pos:
+            return _usage(usage)
+        return cmd_version_check(notify=bool(opts.get("--notify")))
     if cmd == "update-to":
-        if not _need(argv, 3, "ilink.py update-to <tag> [--hook-dir <dir>]"):
+        usage = "ilink.py update-to <tag> [--hook-dir <dir>]"
+        if not _need(argv, 3, usage):
             return 2
-        hook_dir = None
-        args = argv[3:]
-        for i, a in enumerate(args):
-            if a == "--hook-dir" and i + 1 < len(args):
-                hook_dir = args[i + 1]
-        return cmd_update_to(argv[2], hook_dir=hook_dir)
-    if cmd == "subscribe":
-        if not _need(argv, 3, "ilink.py subscribe <owner_id>"):
-            return 2
-        return cmd_subscribe(argv[2])
-    if cmd == "unsubscribe":
-        if not _need(argv, 3, "ilink.py unsubscribe <owner_id>"):
-            return 2
-        return cmd_unsubscribe(argv[2])
+        pos, opts, err = _parse_opts(argv[3:],
+                                     value_opts=("--hook-dir",))
+        if err or pos:
+            return _usage(usage)
+        return cmd_update_to(argv[2], hook_dir=opts.get("--hook-dir"))
+    if cmd in ("subscribe", "unsubscribe", "subscribe-ask-status"):
+        usage = f"ilink.py {cmd} <owner_id>"
+        pos, _o, err = _parse_opts(args)
+        if err or len(pos) != 1:
+            return _usage(usage)
+        fn = {"subscribe": cmd_subscribe,
+              "unsubscribe": cmd_unsubscribe,
+              "subscribe-ask-status": cmd_subscribe_ask_status}[cmd]
+        return fn(pos[0])
     if cmd == "send":
-        if not _need(argv, 5, "ilink.py send <to> <ctx> <text> [--key <id>]"):
+        usage = "ilink.py send <to> <ctx> <text> [--key <id>]"
+        if not _need(argv, 5, usage):
             return 2
-        key, _ = _pop_key(argv[5:])
+        key, rest, err = _pop_key(argv[5:])
+        if err or rest:
+            return _usage(usage)
         return cmd_send(argv[2], argv[3], argv[4], key=key)
     if cmd == "proactive":
-        if not _need(argv, 4, "ilink.py proactive <to> <text> [--key <id>]"):
+        usage = "ilink.py proactive <to> <text> [--key <id>]"
+        if not _need(argv, 4, usage):
             return 2
-        key, _ = _pop_key(argv[4:])
+        key, rest, err = _pop_key(argv[4:])
+        if err or rest:
+            return _usage(usage)
         return cmd_proactive(argv[2], argv[3], key=key)
     if cmd == "typing":
-        if not _need(argv, 4, "ilink.py typing <to> <start|stop>"):
-            return 2
-        return cmd_typing(argv[2], argv[3])
+        usage = "ilink.py typing <to> <start|stop>"
+        pos, _o, err = _parse_opts(args)
+        if err or len(pos) != 2:
+            return _usage(usage)
+        return cmd_typing(pos[0], pos[1])
     if cmd in ("send-image", "send-file", "send-video"):
-        if not _need(argv, 5, f"ilink.py {cmd} <to> <ctx> <path> [--key <id>]"):
+        usage = f"ilink.py {cmd} <to> <ctx> <path> [--key <id>]"
+        if not _need(argv, 5, usage):
             return 2
-        key, _ = _pop_key(argv[5:])
+        key, rest, err = _pop_key(argv[5:])
+        if err or rest:
+            return _usage(usage)
         return cmd_send_media(argv[2], argv[3], argv[4],
                               {"send-image": 2, "send-file": 4,
                                "send-video": 5}[cmd], key=key)
     if cmd == "send-voice":
-        if not _need(argv, 5, "ilink.py send-voice <to> <ctx> <path> [playtime_ms] [--key <id>]"):
+        usage = ("ilink.py send-voice <to> <ctx> <path> "
+                 "[playtime_ms] [--key <id>]")
+        if not _need(argv, 5, usage):
             return 2
-        key, rest = _pop_key(argv[5:])
+        key, rest, err = _pop_key(argv[5:])
+        if err or len(rest) > 1:
+            return _usage(usage)
+        playtime = 0
         if rest:
-            playtime = _int_arg(rest[0], "ilink.py send-voice <to> <ctx> <path> [playtime_ms]")
-            if playtime is None:
-                return 2
-        else:
-            playtime = 0
-        return cmd_send_media(argv[2], argv[3], argv[4], 3, playtime, key=key)
+            playtime = _int_arg(rest[0], usage)
+            if playtime is None or playtime < 0:
+                return _usage(usage)
+        return cmd_send_media(argv[2], argv[3], argv[4], 3, playtime,
+                              key=key)
     if cmd in ("proactive-image", "proactive-file", "proactive-video"):
-        if not _need(argv, 4, f"ilink.py {cmd} <to> <path> [--key <id>]"):
+        usage = f"ilink.py {cmd} <to> <path> [--key <id>]"
+        if not _need(argv, 4, usage):
             return 2
-        key, _ = _pop_key(argv[4:])
+        key, rest, err = _pop_key(argv[4:])
+        if err or rest:
+            return _usage(usage)
         return cmd_proactive_media(argv[2], argv[3],
-                                   {"proactive-image": 2, "proactive-file": 4,
+                                   {"proactive-image": 2,
+                                    "proactive-file": 4,
                                     "proactive-video": 5}[cmd], key=key)
     if cmd == "proactive-voice":
-        if not _need(argv, 4, "ilink.py proactive-voice <to> <path> [playtime_ms] [--key <id>]"):
+        usage = ("ilink.py proactive-voice <to> <path> "
+                 "[playtime_ms] [--key <id>]")
+        if not _need(argv, 4, usage):
             return 2
-        key, rest = _pop_key(argv[4:])
+        key, rest, err = _pop_key(argv[4:])
+        if err or len(rest) > 1:
+            return _usage(usage)
+        playtime = 0
         if rest:
-            playtime = _int_arg(rest[0], "ilink.py proactive-voice <to> <path> [playtime_ms]")
-            if playtime is None:
-                return 2
-        else:
-            playtime = 0
-        return cmd_proactive_media(argv[2], argv[3], 3, playtime, key=key)
+            playtime = _int_arg(rest[0], usage)
+            if playtime is None or playtime < 0:
+                return _usage(usage)
+        return cmd_proactive_media(argv[2], argv[3], 3, playtime,
+                                   key=key)
     print(__doc__)
     return 2
 
