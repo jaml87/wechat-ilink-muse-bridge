@@ -88,7 +88,7 @@ class SmokeTest(unittest.TestCase):
                 mock.patch.object(ilink, "cmd_proactive_media", return_value=media_ret))
 
     def test_all_pass(self):
-        api_m, pro_m, media_m = self._patched({"typing_ticket": "T"})
+        api_m, pro_m, media_m = self._patched({"ret": 0, "typing_ticket": "T"})
         with api_m, pro_m as pro_mock, media_m as media_mock:
             code, out = run_smoke()
         self.assertEqual(code, 0)
@@ -111,7 +111,7 @@ class SmokeTest(unittest.TestCase):
         api_mock.assert_called_once()
 
     def test_send_failed(self):
-        api_m, pro_m, media_m = self._patched({"typing_ticket": "T"}, pro_ret=1)
+        api_m, pro_m, media_m = self._patched({"ret": 0, "typing_ticket": "T"}, pro_ret=1)
         with api_m, pro_m, media_m:
             code, out = run_smoke()
         self.assertEqual(code, 1)
@@ -119,7 +119,7 @@ class SmokeTest(unittest.TestCase):
         self.assertIn("SMOKE_FAILED: send", out)
 
     def test_media_failed(self):
-        api_m, pro_m, media_m = self._patched({"typing_ticket": "T"}, media_ret=1)
+        api_m, pro_m, media_m = self._patched({"ret": 0, "typing_ticket": "T"}, media_ret=1)
         with api_m, pro_m, media_m:
             code, out = run_smoke()
         self.assertEqual(code, 1)
@@ -127,7 +127,7 @@ class SmokeTest(unittest.TestCase):
         self.assertIn("SMOKE_FAILED: media", out)
 
     def test_no_send_skips_both_legs(self):
-        api_m, pro_m, media_m = self._patched({"typing_ticket": "T"})
+        api_m, pro_m, media_m = self._patched({"ret": 0, "typing_ticket": "T"})
         with api_m, pro_m as pro_mock, media_m as media_mock:
             code, out = run_smoke(no_send=True)
         self.assertEqual(code, 0)
@@ -139,7 +139,7 @@ class SmokeTest(unittest.TestCase):
 
     def test_no_owner_fails_send(self):
         os.unlink(os.path.join(DATA_DIR, "owner.json"))
-        api_m, pro_m, media_m = self._patched({"typing_ticket": "T"})
+        api_m, pro_m, media_m = self._patched({"ret": 0, "typing_ticket": "T"})
         with api_m as api_mock, pro_m, media_m:
             code, out = run_smoke()
         self.assertEqual(code, 1)
@@ -152,7 +152,7 @@ class SmokeTest(unittest.TestCase):
     def test_ledger_corrupt_is_chain_failure(self):
         with open(os.path.join(DATA_DIR, "send_ledger.json"), "w") as f:
             f.write("not json{{{")
-        api_m, pro_m, media_m = self._patched({"typing_ticket": "T"})
+        api_m, pro_m, media_m = self._patched({"ret": 0, "typing_ticket": "T"})
         with api_m, pro_m, media_m:
             code, out = run_smoke()
         self.assertEqual(code, 1)
@@ -161,7 +161,7 @@ class SmokeTest(unittest.TestCase):
 
     def test_no_token_fails_login_and_receive(self):
         os.unlink(os.path.join(DATA_DIR, "session.json"))
-        api_m, pro_m, media_m = self._patched({"typing_ticket": "T"},
+        api_m, pro_m, media_m = self._patched({"ret": 0, "typing_ticket": "T"},
                                                pro_ret=1, media_ret=1)
         with api_m, pro_m, media_m:
             code, out = run_smoke()

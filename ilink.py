@@ -3,8 +3,10 @@
 
 Usage:
   ilink.py qrcode              # get login QR, save image, print QR_CODE:<id>
-  ilink.py status <qrcode>     # poll scan status once (JSON)
-  ilink.py login <qrcode>      # poll until confirmed (up to 300s), save token
+  ilink.py login <qrcode> [wait_secs] [--verify-code <PIN>]
+                               # poll until confirmed (up to 300s), save token;
+                               # PIN may also come from ILINK_VERIFY_CODE or,
+                               # on a terminal, an interactive prompt
   ilink.py bind [seconds]      # one 10-min owner-binding window (first sender wins + welcome)
   ilink.py poll                # fetch new messages since cursor (JSON; two-phase: see commit)
   ilink.py download-worker <task_id>  # background media download retry (spawned by poll)
@@ -1052,12 +1054,95 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
 # latest release tag.
 VERSION = "1.3.2"
 HARDENED_BUNDLE_REVISION = "3-p6"
-# iLink protocol channel version, following upstream
-# @tencent-weixin/openclaw-weixin 2.4.10 (2026-10-11). Upstream sends
-# its own package version here; this bridge used to hardcode "1.0.2"
-# and the server still accepted it, but the declared client is then
-# years behind. Bumped 2026-11-23 by user decision.
-CHANNEL_VERSION = "2.4.10"
+# iLink protocol channel version. The official protocol parses only
+# the first three numeric segments as the openclaw-weixin plugin
+# version and treats the rest as a suffix, so another host must put
+# the plugin version first and its own version in the suffix:
+# "3.0.1/wechat-bridge-2.0.0" declares plugin 3.0.1, bridge 2.0.0.
+# bot_agent is the ASCII Name/Version observability identifier sent
+# alongside it in base_info (logging/monitoring attribution only).
+CHANNEL_VERSION = "3.0.1/wechat-bridge-2.0.0"
+BOT_AGENT = "wechat-bridge/2.0.0"
+
+
+def _client_version_header(channel_version=CHANNEL_VERSION):
+    """iLink-App-ClientVersion value: the channel version's first
+    three segments packed as 0x00MMNNPP, as a decimal string
+    (3.0.1 -> 0x00030001 -> "196609"). Unparseable input packs as
+    0.0.0 rather than raising: a header must never break a request."""
+    m = re.match(r"^[vV]?(\d+)\.(\d+)\.(\d+)", str(channel_version or ""))
+    if not m:
+        return "0"
+    major, minor, patch = (int(g) & 0xFF for g in m.groups())
+    return str((major << 16) | (minor << 8) | patch)
+
+
+def _app_headers():
+    """The application headers every iLink request carries. QR-code
+    status polling sends ONLY these (no AuthorizationType,
+    Authorization or X-WECHAT-UIN)."""
+    return {
+        "iLink-App-Id": "bot",
+        "iLink-App-ClientVersion": _client_version_header(),
+    }
+
+
+def _base_info():
+    """base_info for authenticated bot POSTs: channel_version plus
+    the bot_agent observability identifier."""
+    return {"channel_version": CHANNEL_VERSION, "bot_agent": BOT_AGENT}
+
+
+def _numeric_code(value):
+    """An int protocol code, or None when the value is not one.
+    Booleans and numeric strings are not codes (the protocol types
+    ret/errcode/code as numbers); integral floats are accepted."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return None
+
+
+def _is_session_pause(data):
+    """True when a response carries the -14 session-pause code in
+    ret, errcode or the legacy code field."""
+    if not isinstance(data, dict):
+        return False
+    return any(_numeric_code(data.get(field)) == -14
+               for field in ("ret", "errcode", "code"))
+
+
+def _getupdates_failure(data):
+    """(field, value) for a failed getUpdates response, else None.
+    The official monitor checks non-zero ret OR errcode; the legacy
+    code field is checked the same way. A present-but-non-numeric
+    code is a malformed failure, never a silent success. Missing
+    fields are fine (older responses carried none of them)."""
+    if not isinstance(data, dict):
+        return ("response", "not-an-object")
+    for field in ("ret", "errcode", "code"):
+        if field not in data or data[field] is None:
+            continue
+        value = _numeric_code(data[field])
+        if value is None:
+            return (field, "invalid")
+        if value != 0:
+            return (field, value)
+    return None
+
+
+def _getconfig_ok(data):
+    """getConfig is accepted only on ret === 0 exactly: a missing,
+    non-numeric or non-zero ret means the payload (typing ticket
+    included) must not be trusted or cached."""
+    return (isinstance(data, dict)
+            and _numeric_code(data.get("ret")) == 0
+            and "ret" in data)
+
+
 VERSION_CHECK_URL = ("https://api.github.com/repos/gfydfhcf/"
                      "wechat-ilink-muse-bridge/releases/latest")
 VERSION_NOTIFY_FILE = os.path.join(BRIDGE, "version_notify.json")
@@ -2115,7 +2200,7 @@ def _send_welcome_segment(to_user_id, context_token, text, token, client_id):
             return True, 0
         if outcome == "token_expired":
             return False, -14
-        return False, data.get("code", 0)
+        return False, _send_failure_code(data)
     return False, None
 
 
@@ -2207,15 +2292,24 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
             try:
                 data = api("POST", "ilink/bot/getupdates",
                            {"get_updates_buf": buf,
-                            "base_info": {"channel_version": CHANNEL_VERSION}},
+                            "base_info": _base_info()},
                            token=token, timeout=40)
             except Exception as e:
                 print(f"BIND_ERROR:{e}", file=sys.stderr, flush=True)
                 time.sleep(min(2, max(0, deadline - time.time())))
                 continue
-            if data.get("code") == -14:
+            if _is_session_pause(data):
                 print("TOKEN_EXPIRED")
                 return 2
+            failure = _getupdates_failure(data)
+            if failure:
+                # Non-zero ret/errcode (not -14): a failed round, not
+                # an empty one — never claim/commit from it; retry
+                # inside the window like a network error.
+                print(f"BIND_ERROR:getupdates {failure[0]}={failure[1]}",
+                      file=sys.stderr, flush=True)
+                time.sleep(min(2, max(0, deadline - time.time())))
+                continue
             new_buf = data.get("get_updates_buf") or buf
             fresh, new_ids = filter_seen(data.get("msgs") or [])
             winner = None
@@ -2276,23 +2370,36 @@ def cmd_bind(wait_secs=BIND_DEFAULT_SECONDS):
         _release_bind_lock(lock)
 
 
-def headers(token=None):
+def headers(token=None, app_only=False):
+    """Request headers. Normal bot API calls carry the app headers
+    plus AuthorizationType / X-WECHAT-UIN (and Authorization when a
+    token is given; the get_bot_qrcode POST deliberately has none).
+    app_only=True is the QR-code status poll: application headers
+    only, no auth material of any kind."""
+    if app_only:
+        return _app_headers()
     uin = str(random.randint(0, 0xFFFFFFFF))
     h = {
         "Content-Type": "application/json",
         "AuthorizationType": "ilink_bot_token",
         "X-WECHAT-UIN": base64.b64encode(uin.encode()).decode(),
     }
+    h.update(_app_headers())
     if token:
         h["Authorization"] = f"Bearer {token}"
     return h
 
 
-def api(method, path, body=None, token=None, timeout=40):
-    url = f"{BASE_URL}/{path}"
+def api(method, path, body=None, token=None, timeout=40,
+        app_only=False, base_url=None):
+    # base_url is only ever a validated https://*.weixin.qq.com host
+    # (the scaned_but_redirect polling host); _validate_wechat_url
+    # below re-checks the full URL either way.
+    url = f"{(base_url or BASE_URL).rstrip('/')}/{path.lstrip('/')}"
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(_validate_wechat_url(url), data=data,
-                                 headers=headers(token), method=method)
+                                 headers=headers(token, app_only=app_only),
+                                 method=method)
     # Use the same redirect policy as media requests: never forward a
     # bearer-authenticated API request to a host outside Tencent's allowlist.
     with _wechat_urlopen(req, timeout=timeout) as r:
@@ -2323,9 +2430,25 @@ def save_session(s):
     _atomic_write(SESSION_FILE, lambda f: json.dump(s, f))
 
 
+def _local_token_list():
+    """Recent local bot tokens for get_bot_qrcode's local_token_list
+    (protocol: at most 10, may be empty). This bridge stores one
+    session, so the list is that token or empty. The values are
+    credentials: they go in the request body only — never printed,
+    logged, or included in any diagnostic."""
+    token = load_session().get("bot_token")
+    if isinstance(token, str) and token:
+        return [token]
+    return []
+
+
 def _fetch_qrcode():
-    """Fetch a fresh QR code. Returns the raw get_bot_qrcode response."""
-    return api("GET", "ilink/bot/get_bot_qrcode?bot_type=3")
+    """Fetch a fresh QR code: POST get_bot_qrcode?bot_type=3 with
+    {"local_token_list": [...]} and no base_info / Authorization
+    (the JSON POST headers still carry AuthorizationType and
+    X-WECHAT-UIN). Returns the raw response."""
+    return api("POST", "ilink/bot/get_bot_qrcode?bot_type=3",
+               {"local_token_list": _local_token_list()})
 
 
 def _print_qrcode(data):
@@ -2333,6 +2456,8 @@ def _print_qrcode(data):
     qrcode string, for the login loop's auto-refresh."""
     qrcode = data["qrcode"]
     img = data.get("qrcode_img_content", "")
+    if not isinstance(img, str):
+        img = ""
     if img.startswith("data:image/"):
         header, b64 = img.split(",", 1)
         m = re.search(r"data:image/(\w+)", header)
@@ -2374,60 +2499,196 @@ def _save_login_session(st):
     save_session(s)
 
 
+def _validate_redirect_host(host):
+    """Validate a scaned_but_redirect redirect_host. It must be a
+    bare *.weixin.qq.com host (no scheme, port, path, userinfo or
+    query — the polling URL is built as https://<host>/...), or
+    None when it must not be followed."""
+    if not isinstance(host, str):
+        return None
+    host = host.strip().lower().rstrip(".")
+    if (not host or any(c in host for c in "/?#@: \t\r\n")
+            or not (host in WECHAT_ALLOWED_EXACT_HOSTS
+                    or any(host.endswith(s)
+                           for s in WECHAT_ALLOWED_HOST_SUFFIXES))):
+        return None
+    try:
+        _validate_wechat_url(f"https://{host}/")
+    except ValueError:
+        return None
+    return host
+
+
+def _read_verify_code(queued=None):
+    """Obtain a numeric PIN for a need_verifycode challenge.
+
+    Order: an explicitly queued code (--verify-code /
+    ILINK_VERIFY_CODE, passed in by cmd_login), then an interactive
+    terminal prompt, then one already-available stdin line (piped
+    input). Returns the digit string, or None when no code can be
+    obtained without blocking a non-interactive caller — cmd_login
+    then exits 4 with instructions instead of polling forever.
+    The code itself is never printed."""
+    if queued:
+        code = str(queued).strip()
+        return code if code.isdigit() else None
+    stdin = sys.stdin
+    try:
+        interactive = bool(stdin.isatty())
+    except Exception:
+        interactive = False
+    if not interactive:
+        # Piped stdin: read only when a line is already available.
+        # A closed/empty pipe is EOF (no code); an open pipe with
+        # nothing written must not block an agent-driven login.
+        try:
+            import select
+            ready, _, _ = select.select([stdin], [], [], 0)
+            if not ready:
+                return None
+        except Exception:
+            pass  # no fileno (e.g. StringIO in tests): just read
+    for _ in range(3 if interactive else 1):
+        if interactive:
+            print("VERIFY_CODE_REQUIRED: type the numeric code shown "
+                  "in WeChat and press Enter", flush=True)
+        try:
+            code = stdin.readline().strip()
+        except Exception:
+            return None
+        if code.isdigit():
+            return code
+        if code:
+            print("VERIFY_CODE_INVALID: digits only", flush=True)
+        if not interactive:
+            return None
+    return None
+
+
 def _follow_login_redirect(redirect):
     """Follow one server-driven login redirect. Returns the parsed JSON
     dict, or {} when the follow fails or yields nothing parseable.
     Absolute URLs go direct; relative paths go through api()."""
     try:
+        if not isinstance(redirect, str) or not redirect:
+            return {}
         if redirect.startswith("http"):
-            req = urllib.request.Request(_validate_wechat_url(redirect), method="GET")
+            req = urllib.request.Request(
+                _validate_wechat_url(redirect), method="GET",
+                headers=headers(app_only=True))
             with _wechat_urlopen(req, timeout=35) as resp:
                 data, complete = _read_capped(resp, API_MAX_BYTES)
                 if not complete:
                     return {}
-                return json.loads(data.decode())
-        return api("GET", redirect, timeout=35)
+                parsed = json.loads(data.decode())
+                return parsed if isinstance(parsed, dict) else {}
+        result = api("GET", redirect, timeout=35, app_only=True)
+        return result if isinstance(result, dict) else {}
     except Exception:
         return {}
 
 
-def cmd_login(qrcode, wait_secs=300):
-    """Wait for a QR scan to confirm. Beyond the old confirmed /
-    expired / canceled / timeout handling, this also covers the
-    branches the old loop could only time out or fail on (none of
-    them has ever triggered in production, so all of this is
-    defensive — the confirmed path is unchanged):
-    - expired: auto-refresh the QR code (max 3 refreshes) and keep
-      waiting instead of failing outright;
-    - binded / binded_redirect: the account is already bound; with a
-      bot_token present this is a success, not a failure;
-    - redirect / redirect_url: follow it once per round, and accept a
-      confirmed result from the followed response;
-    - need_verify / verify_url: print the verification URL for the
-      operator to complete in WeChat and keep polling; when the server
-      explicitly asks for a typed code, read one line from stdin and
-      resubmit it with the next status poll (best-effort: a server
-      that ignores the parameter just keeps polling as before)."""
+def cmd_login(qrcode, wait_secs=300, verify_code=None):
+    """Wait for a QR scan to confirm, following the official
+    get_qrcode_status state machine:
+
+    - wait / scaned: keep polling (scaned also clears any PIN: the
+      code was accepted, later polls must not resend it);
+    - need_verifycode / confirmed_but_need_verifycode (any status
+      containing "need_verifycode"): read the numeric PIN shown in
+      WeChat and send it as verify_code on the NEXT poll only. The
+      PIN comes from --verify-code / ILINK_VERIFY_CODE when given,
+      else an interactive prompt / piped stdin line; when none can
+      be obtained non-interactively, exit 4 with instructions
+      instead of polling forever. A still-need_verifycode reply
+      means the PIN was wrong: ask again;
+    - verify_code_blocked / expired: clear the PIN and fetch a fresh
+      QR code (shared cap of 3 refreshes, original deadline kept);
+    - scaned_but_redirect: switch status polling to the returned
+      redirect_host, but only after it passes the
+      *.weixin.qq.com host validation;
+    - binded_redirect: already bound — no new credential is issued;
+      say so explicitly (exit 0 only when a local session already
+      exists to proceed with, else 1);
+    - confirmed: save the session.
+
+    Legacy branches are kept for compatibility: binded (or a
+    binded_redirect field) with a bot_token is a success, a
+    redirect/redirect_url is followed once per round, and
+    need_verify/verify_url challenges surface the URL and keep
+    polling. Status polls send application headers only.
+
+    Exit codes: 0 logged in (or already bound with a local
+    session), 1 failed/timeout, 4 PIN required but unavailable."""
+    from urllib.parse import quote
     deadline = time.time() + wait_secs
     refreshes = 0
-    verify_code = None
+    queued_pin = verify_code or os.environ.get("ILINK_VERIFY_CODE") or None
+    pending_pin = None  # PIN to attach to the next status poll
+    poll_base_url = None  # None = BASE_URL; set by scaned_but_redirect
     while time.time() < deadline:
         try:
-            url = f"ilink/bot/get_qrcode_status?qrcode={qrcode}"
-            if verify_code:
-                url += f"&verify_code={verify_code}"
-            st = api("GET", url, timeout=35)
+            url = ("ilink/bot/get_qrcode_status?qrcode="
+                   + quote(str(qrcode), safe=""))
+            if pending_pin:
+                url += "&verify_code=" + quote(pending_pin, safe="")
+            st = api("GET", url, timeout=35, app_only=True,
+                     base_url=poll_base_url)
         except Exception as e:
-            print(f"STATUS_ERROR:{e}", flush=True)
+            # Type name only: the exception text could carry the
+            # request URL, PIN included.
+            print(f"STATUS_ERROR:{type(e).__name__}", flush=True)
             time.sleep(3)
             continue
+        if not isinstance(st, dict):
+            st = {}
         status = st.get("status")
+        if not isinstance(status, str):
+            status = None
         print(f"SCAN_STATUS:{status}", flush=True)
+        submitted_pin = pending_pin
+        pending_pin = None
+        # PIN challenge first: confirmed_but_need_verifycode must
+        # not save a session before the PIN is accepted.
+        if ((status and "need_verifycode" in status)
+                or st.get("need_verify_code") or status == "verify_code"):
+            if st.get("verify_url"):
+                print(f"VERIFY_URL:{st['verify_url']}", flush=True)
+            print("VERIFY_CODE_REQUIRED: enter the numeric PIN shown "
+                  "in WeChat", flush=True)
+            pin = _read_verify_code(queued_pin)
+            queued_pin = None
+            if pin is None:
+                print("LOGIN_FAILED:verify_code_required — WeChat is "
+                      "asking for a numeric PIN; re-run login with "
+                      "--verify-code <PIN> (or set ILINK_VERIFY_CODE), "
+                      "or run it in a terminal to type the PIN",
+                      flush=True)
+                return 4
+            pending_pin = pin
+            continue
         if status == "confirmed":
+            if not st.get("bot_token"):
+                print("LOGIN_FAILED:confirmed_no_token")
+                return 1
             _save_login_session(st)
             _remove_qrcode_images()
             print("LOGIN_OK")
             return 0
+        if status == "binded_redirect":
+            # Already bound: the server issues no new credential.
+            # Never save a token from this response.
+            _remove_qrcode_images()
+            if load_session().get("bot_token"):
+                print("LOGIN_ALREADY_BOUND:binded_redirect — this bot "
+                      "is already bound and a local session exists; "
+                      "no new credential was issued", flush=True)
+                return 0
+            print("LOGIN_ALREADY_BOUND:binded_redirect — this bot is "
+                  "already bound and no new credential was issued; "
+                  "there is no local session to proceed with",
+                  flush=True)
+            return 1
         if status == "binded" or st.get("binded_redirect"):
             if st.get("bot_token"):
                 _save_login_session(st)
@@ -2436,9 +2697,22 @@ def cmd_login(qrcode, wait_secs=300):
                 return 0
             print("LOGIN_FAILED:binded_no_token")
             return 1
+        if status == "scaned_but_redirect":
+            host = _validate_redirect_host(st.get("redirect_host"))
+            if host is None:
+                print("LOGIN_FAILED:redirect_host_rejected — "
+                      "redirect_host is not an allowlisted "
+                      "*.weixin.qq.com host", flush=True)
+                return 1
+            poll_base_url = f"https://{host}"
+            print(f"LOGIN_REDIRECT_HOST:{host}", flush=True)
+            continue
         redirect = st.get("redirect") or st.get("redirect_url")
         if redirect:
-            print(f"LOGIN_REDIRECT:{redirect}", flush=True)
+            # Host/path only, never the query: a redirect URL may
+            # carry credential material.
+            shown = str(redirect).split("?", 1)[0]
+            print(f"LOGIN_REDIRECT:{shown}", flush=True)
             followed = _follow_login_redirect(redirect)
             if (isinstance(followed, dict)
                     and followed.get("status") == "confirmed"
@@ -2449,39 +2723,37 @@ def cmd_login(qrcode, wait_secs=300):
                 return 0
             time.sleep(2)
             continue
-        if (status in ("need_verify", "verify", "verify_code")
-                or st.get("verify_url") or st.get("need_verify_code")):
+        if status in ("need_verify", "verify") or st.get("verify_url"):
             if st.get("verify_url"):
                 print(f"VERIFY_URL:{st['verify_url']}", flush=True)
-            if st.get("need_verify_code") or status == "verify_code":
-                try:
-                    print("VERIFY_CODE_REQUIRED: type the code and press Enter",
-                          flush=True)
-                    code = sys.stdin.readline().strip()
-                except Exception:
-                    code = ""
-                verify_code = code or None
             time.sleep(2)
             continue
-        if status == "expired":
+        if status in ("expired", "verify_code_blocked"):
             if refreshes >= 3:
-                print("LOGIN_FAILED:expired")
+                print(f"LOGIN_FAILED:{status} — QR refresh limit "
+                      "reached, start login again later", flush=True)
                 return 1
             refreshes += 1
+            queued_pin = None
+            pending_pin = None
+            poll_base_url = None
             try:
                 data = _fetch_qrcode()
             except Exception as e:
-                print(f"QR_REFRESH_ERROR:{e}", flush=True)
+                print(f"QR_REFRESH_ERROR:{type(e).__name__}", flush=True)
                 return 1
             qrcode = _print_qrcode(data)
-            # L14: keep the ORIGINAL deadline — refreshing the QR
-            # must not silently stretch the wait (3 refreshes used to
-            # turn 300s into 1200s). The loop exits on the original
-            # deadline with LOGIN_TIMEOUT.
+            # Keep the ORIGINAL deadline — refreshing the QR must
+            # not silently stretch the wait. The loop exits on the
+            # original deadline with LOGIN_TIMEOUT.
             continue
         if status == "canceled":
             print(f"LOGIN_FAILED:{status}")
             return 1
+        # wait / scaned / anything unknown: keep polling. A scaned
+        # reply after a PIN submission means the PIN was accepted;
+        # pending_pin is already cleared, so it is not resent.
+        _ = submitted_pin
         time.sleep(2)
     print("LOGIN_TIMEOUT")
     return 1
@@ -2547,15 +2819,25 @@ def cmd_poll():
     buf = s.get("cursor", "")
     try:
         data = api("POST", "ilink/bot/getupdates",
-                   {"get_updates_buf": buf, "base_info": {"channel_version": CHANNEL_VERSION}},
+                   {"get_updates_buf": buf, "base_info": _base_info()},
                    token=token, timeout=40)
     except Exception as e:
         print(f"POLL_ERROR:{e}")
         return 1
-    if data.get("code") == -14:
+    if _is_session_pause(data):
+        # ret / errcode / legacy code -14: session pause. Inside the
+        # backoff window this is TOKEN_STALE (hook stays silent and
+        # keeps polling); only a streak past the window expires.
         return _report_token_status()
-    if data.get("code", 0) == 0:
-        _clear_token_stale()
+    failure = _getupdates_failure(data)
+    if failure:
+        # Other non-zero ret/errcode: a failed round. Report it as
+        # POLL_ERROR so the hook's poll-failing backoff/alert loop
+        # handles retries; never process msgs or advance the cursor
+        # from a failed response, and never clear the stale marker.
+        print(f"POLL_ERROR:getupdates {failure[0]}={failure[1]}")
+        return 1
+    _clear_token_stale()
     new_buf = data.get("get_updates_buf") or buf
     fresh, new_ids = filter_seen(data.get("msgs") or [])
     try:
@@ -2826,7 +3108,7 @@ def _send_raw(to_user_id, context_token, text, token, client_id=None):
             "message_state": 2,
             "item_list": [{"type": 1, "text_item": {"text": text}}],
         },
-        "base_info": {"channel_version": CHANNEL_VERSION},
+        "base_info": _base_info(),
     }
     if context_token:
         body["msg"]["context_token"] = context_token
@@ -3170,22 +3452,45 @@ def _mark_send_ledger_sent(key, client_id):
     _write_send_ledger(book)
 
 
+def _send_failure_code(data):
+    """The first non-zero protocol code in a send response
+    (ret, then errcode, then legacy code), else 0. Diagnostics
+    only — classification is _classify_send_response."""
+    if not isinstance(data, dict):
+        return 0
+    for field in ("ret", "errcode", "code"):
+        value = _numeric_code(data.get(field))
+        if value:
+            return value
+    return 0
+
+
 def _classify_send_response(data, require_message_id=False):
     """Shared send/proactive outcome rule: 'ok' | 'token_expired' | 'app_error'.
-    code -14 is always token expiry; code != 0 is an application failure.
-    When require_message_id is set (media sends), a code-0 response with
-    no message_id is also an application failure, not a success.
+    Per the official protocol, sendMessage fails on a non-zero ret;
+    a missing ret does not trigger that check. The legacy code
+    field keeps its old meaning (non-zero = application failure),
+    and -14 in ret/errcode/code is always the session-pause/token
+    case. A present-but-non-numeric ret/code is malformed and
+    fails closed. When require_message_id is set, a success-coded
+    response with no message_id is also an application failure,
+    not a success.
     Contract note (S5, decided 2026-11-23, issue #8): text sends now
     also require message_id, like media sends. A code-0 reply without
     one is a silent drop — the server accepted nothing — and must
     surface as an application failure instead of being recorded as
     sent. The standing contract is that the server always returns
     message_id for a successful send."""
-    code = data.get("code", 0)
-    if code == -14:
-        return "token_expired"
-    if code != 0:
+    if not isinstance(data, dict):
         return "app_error"
+    if _is_session_pause(data):
+        return "token_expired"
+    for field in ("ret", "code"):
+        if field not in data or data[field] is None:
+            continue
+        value = _numeric_code(data[field])
+        if value is None or value != 0:
+            return "app_error"
     if require_message_id and not data.get("message_id"):
         return "app_error"
     return "ok"
@@ -3193,11 +3498,12 @@ def _classify_send_response(data, require_message_id=False):
 
 def _proactive_needs_tokenless_retry(data, require_message_id=False):
     """proactive's retry-without-token trigger, on top of the shared rule:
-    any non-ok outcome, or a ret == -2 / 'prepare failed' response even
-    when code == 0 (the stale-context_token signature)."""
+    any non-ok outcome — which now includes the ret == -2
+    stale-context_token signature, since a non-zero ret is an
+    application failure — or a 'prepare failed' errmsg on an
+    otherwise-ok response. (cmd_proactive still checks
+    token_expired first, so a -14 never tokenless-retries.)"""
     if _classify_send_response(data, require_message_id) != "ok":
-        return True
-    if data.get("ret") == -2:
         return True
     return "prepare failed" in str(data.get("errmsg", ""))
 
@@ -3455,7 +3761,7 @@ def cmd_send(to_user_id, context_token, text, key=None):
             "message_state": 2,
             "item_list": [{"type": 1, "text_item": {"text": text}}],
         },
-        "base_info": {"channel_version": CHANNEL_VERSION},
+        "base_info": _base_info(),
     }
     if context_token:
         # L15: align with _send_raw, which only sends a truthy
@@ -3508,27 +3814,43 @@ def cmd_send(to_user_id, context_token, text, key=None):
 
 
 def _typing_ticket(to_user_id, token, force=False):
-    """取（或刷新）某用户的 typing_ticket，缓存在 contacts 里（TTL 9 分钟）。"""
+    """取（或刷新）某用户的 typing_ticket，缓存在 contacts 里（TTL 9 分钟）。
+
+    getConfig 只接受 ret === 0：失败（含缺 ret）时不采信、不缓存
+    响应里的 ticket，改用已有缓存（可能已过期）或 None 降级，并把
+    缓存时间清零安排下一次调用重试刷新。"""
     contacts = load_contacts()
     entry = contacts.get(to_user_id) or {}
+    if not isinstance(entry, dict):
+        entry = {}
     now = int(time.time())
-    if (not force and entry.get("typing_ticket")
+    cached = entry.get("typing_ticket") or None
+    if (not force and cached
             and now - entry.get("typing_ticket_at", 0) < 540):
-        return entry["typing_ticket"]
+        return cached
     ctx = entry.get("context_token")
     if not ctx:
-        return None
+        return cached
     data = api("POST", "ilink/bot/getconfig",
                {"ilink_user_id": to_user_id, "context_token": ctx,
-                "base_info": {"channel_version": CHANNEL_VERSION}},
+                "base_info": _base_info()},
                token=token, timeout=20)
-    ticket = data.get("typing_ticket")
-    if ticket:
-        entry["typing_ticket"] = ticket
+    if _getconfig_ok(data) and data.get("typing_ticket"):
+        entry["typing_ticket"] = data["typing_ticket"]
         entry["typing_ticket_at"] = now
         contacts[to_user_id] = entry
-        save_contacts(contacts)
-    return ticket
+        if _json_file_readable(CONTACTS_FILE):
+            save_contacts(contacts)
+        return entry["typing_ticket"]
+    # Failed or ticket-less config: keep the cached ticket as the
+    # degraded fallback, but mark it stale so the next call retries
+    # getConfig instead of trusting the cache for another TTL.
+    if cached and entry.get("typing_ticket_at"):
+        entry["typing_ticket_at"] = 0
+        contacts[to_user_id] = entry
+        if _json_file_readable(CONTACTS_FILE):
+            save_contacts(contacts)
+    return cached
 
 
 def cmd_typing(to_user_id, status_word):
@@ -3554,7 +3876,7 @@ def cmd_typing(to_user_id, status_word):
         data = api("POST", "ilink/bot/sendtyping",
                    {"ilink_user_id": to_user_id, "typing_ticket": ticket,
                     "status": status,
-                    "base_info": {"channel_version": CHANNEL_VERSION}},
+                    "base_info": _base_info()},
                    token=token, timeout=20)
         if data.get("ret", 0) != 0:
             # ticket 可能已失效，强制刷新后重试一次；刷新仍无票据时
@@ -3566,7 +3888,7 @@ def cmd_typing(to_user_id, status_word):
             data = api("POST", "ilink/bot/sendtyping",
                        {"ilink_user_id": to_user_id, "typing_ticket": ticket,
                         "status": status,
-                        "base_info": {"channel_version": CHANNEL_VERSION}},
+                        "base_info": _base_info()},
                        token=token, timeout=20)
             if data.get("ret", 0) != 0:
                 print(f"TYPING_FAILED:{str(data)[:200]}")
@@ -3600,7 +3922,7 @@ def _send_item_raw(to_user_id, context_token, item, token, client_id=None):
             "message_state": 2,
             "item_list": [item],
         },
-        "base_info": {"channel_version": CHANNEL_VERSION},
+        "base_info": _base_info(),
     }
     if context_token:
         body["msg"]["context_token"] = context_token
@@ -3630,7 +3952,7 @@ def _upload_media(to_user_id, data, media_type, token):
         "filesize": len(ciphertext),
         "aeskey": aeskey_hex,
         "no_need_thumb": True,
-        "base_info": {"channel_version": CHANNEL_VERSION},
+        "base_info": _base_info(),
     }
     r = api("POST", "ilink/bot/getuploadurl", body, token=token, timeout=20)
     upload_param = r.get("upload_param")
@@ -4001,12 +4323,12 @@ def cmd_health(offline=False):
             try:
                 data = api("POST", "ilink/bot/getconfig",
                            {"ilink_user_id": owner, "context_token": ctx,
-                            "base_info": {"channel_version": CHANNEL_VERSION}},
+                            "base_info": _base_info()},
                            token=token, timeout=12)
-                if data.get("typing_ticket"):
+                if _getconfig_ok(data) and data.get("typing_ticket"):
                     lines.append("probe: token valid (getconfig OK)")
-                elif data.get("code") == -14:
-                    problems.append("token expired (getconfig code -14), re-scan needed")
+                elif _is_session_pause(data):
+                    problems.append("token expired (getconfig -14), re-scan needed")
                 else:
                     warnings.append(f"probe result unclear: {str(data)[:80]}")
             except Exception as e:
@@ -4171,15 +4493,15 @@ def cmd_smoke_test(no_send=False, to_user_id=None):
             try:
                 data = api("POST", "ilink/bot/getconfig",
                            {"ilink_user_id": target, "context_token": ctx,
-                            "base_info": {"channel_version": CHANNEL_VERSION}},
+                            "base_info": _base_info()},
                            token=token, timeout=12)
             except Exception as e:
                 _check("login", "FAIL", f"probe failed: {type(e).__name__}")
             else:
-                if data.get("typing_ticket"):
+                if _getconfig_ok(data) and data.get("typing_ticket"):
                     _check("login", "PASS", "getconfig OK")
-                elif data.get("code") == -14:
-                    _check("login", "FAIL", "token expired (getconfig code -14)")
+                elif _is_session_pause(data):
+                    _check("login", "FAIL", "token expired (getconfig -14)")
                 else:
                     _check("login", "FAIL", f"probe unclear: {str(data)[:80]}")
 
@@ -4651,15 +4973,31 @@ def main(argv):
         cmd_qrcode()
         return 0
     if cmd == "login":
-        if not _need(argv, 3, "ilink.py login <qrcode> [wait_secs]"):
+        usage = ("ilink.py login <qrcode> [wait_secs] "
+                 "[--verify-code <PIN>]")
+        if not _need(argv, 3, usage):
             return 2
-        if len(argv) > 3:
-            wait = _int_arg(argv[3], "ilink.py login <qrcode> [wait_secs]")
-            if wait is None:
+        wait = 300
+        verify_code = None
+        args = argv[3:]
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "--verify-code" and i + 1 < len(args):
+                verify_code = args[i + 1]
+                i += 2
+            elif arg.startswith("--verify-code="):
+                verify_code = arg.split("=", 1)[1]
+                i += 1
+            elif arg.isdigit():
+                wait = _int_arg(arg, usage)
+                if wait is None:
+                    return 2
+                i += 1
+            else:
+                print(f"usage: {usage}", file=sys.stderr)
                 return 2
-        else:
-            wait = 300
-        return cmd_login(argv[2], wait)
+        return cmd_login(argv[2], wait, verify_code=verify_code)
     if cmd == "bind":
         if len(argv) > 2:
             secs = _int_arg(argv[2], "ilink.py bind [seconds]")
