@@ -13,6 +13,7 @@ Usage:
   ilink.py poll                # fetch new messages since cursor (JSON; two-phase: see commit)
   ilink.py download-worker <task_id>  # background media download retry (spawned by poll)
   ilink.py download-done-merge <pending>  # hook helper: merge finished downloads into pending queue
+  ilink.py queue-merge-processing <pending> <processing>  # hook helper: fold stale processing back into pending
   ilink.py commit              # commit a poll round (commit block via stdin): cursor + seen ids
   ilink.py send <to> <ctx> <text> [--key <id>]  # send text reply (use - for stdin)
   ilink.py proactive <to> <text> [--key <id>]   # proactive push via cached context_token
@@ -1010,52 +1011,211 @@ def cmd_download_done_merge(pending_path):
         return 0
 
 
+def _read_queue_file(path):
+    """(msgs, corrupt): strict queue shape, shared by merge helpers.
+    Missing/empty file is ([], False); unparseable or wrong-shaped
+    is ([], True) — callers must leave a corrupt file untouched."""
+    try:
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return [], False
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return [], True
+    if not isinstance(data, dict) or not isinstance(data.get("msgs"), list):
+        return [], True
+    return data["msgs"], False
+
+
+def cmd_queue_merge_processing(pending_path, processing_path):
+    """Hook helper: fold a stale processing batch back into pending.
+
+    Prints how many processing messages were merged (prepended,
+    deduped by message_id against pending), or -1 when either file
+    is corrupt — in which case NOTHING is touched, so the scene
+    stays intact for inspection. The pending rewrite is atomic
+    (unique tmp, 0600) and happens before processing is removed, so
+    a crash between the steps only duplicates (deduped next merge /
+    by send keys), never loses. Entries without a message_id cannot
+    be deduped and are always kept."""
+    proc_msgs, proc_corrupt = _read_queue_file(processing_path)
+    pend_msgs, pend_corrupt = _read_queue_file(pending_path)
+    if proc_corrupt or pend_corrupt:
+        print(-1)
+        return 0
+    if not os.path.exists(processing_path):
+        print(0)
+        return 0
+    have = {str(m.get("message_id")) for m in pend_msgs
+            if isinstance(m, dict) and m.get("message_id") is not None}
+    merged = []
+    for m in proc_msgs:
+        mid = m.get("message_id") if isinstance(m, dict) else None
+        if mid is not None and str(mid) in have:
+            continue
+        if mid is not None:
+            have.add(str(mid))
+        merged.append(m)
+    tmp = (f"{pending_path}.tmp-merge-{os.getpid()}-"
+           f"{random.randint(0, 0xFFFFFF):06x}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, json.dumps({"msgs": merged + pend_msgs},
+                                ensure_ascii=False).encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, pending_path)
+    os.chmod(pending_path, 0o600)
+    try:
+        os.remove(processing_path)
+    except OSError:
+        pass
+    print(len(merged))
+    return 0
+
+
 MEDIA_PRUNE_MAX_AGE_DAYS = 30  # align with QUOTE_CACHE_TTL: a quoted
 # original expires from the cache after the same window
 MEDIA_PRUNE_MAX_TOTAL_BYTES = 500 * 1024 * 1024
 
 
-def _quote_referenced_media_paths():
-    """(absolute paths, basenames) still referenced by the quote cache.
-    Pruning must never delete a file a live cache entry points at."""
-    try:
-        cache = _load_quote_cache()
-    except Exception:
-        return set(), set()
+class _PruneAbort(Exception):
+    """Prune must delete nothing: a reference source is corrupt, so
+    the exempt set cannot be trusted (fail closed)."""
+
+
+def _prune_reference_paths():
+    """(absolute paths, basenames, invalid_count) exempt from pruning.
+
+    Sources: live quote-cache entries (expired past QUOTE_CACHE_TTL
+    no longer exempt; wrong-shaped entries are skipped and counted,
+    never crash), the download-done queue, and the hook pending /
+    processing queues (media_path and quoted_media_path). A corrupt
+    reference file raises _PruneAbort — deleting on a guessed exempt
+    set could remove a file a queued batch still points at.
+    Basename exemption is narrowed: it only applies when the
+    referenced path lives in MEDIA_DIR or no longer exists (moved),
+    so a same-named file elsewhere cannot exempt media by accident."""
     paths = set()
-    for ent in cache.get("by_id", {}).values():
-        p = (ent or {}).get("media_path")
-        if p:
-            paths.add(os.path.abspath(p))
-    return paths, {os.path.basename(p) for p in paths}
+    invalid = 0
+    now = int(time.time())
+    # Quote cache: missing is fine, corrupt aborts.
+    try:
+        with open(QUOTE_CACHE_FILE) as f:
+            cache = json.load(f)
+    except FileNotFoundError:
+        cache = None
+    except (OSError, ValueError):
+        raise _PruneAbort("quote_cache_corrupt")
+    if cache is not None:
+        if not isinstance(cache, dict) \
+                or not isinstance(cache.get("by_id", {}), dict):
+            raise _PruneAbort("quote_cache_corrupt")
+        for ent in cache.get("by_id", {}).values():
+            if not isinstance(ent, dict):
+                invalid += 1
+                continue
+            media_path = ent.get("media_path")
+            if media_path is None:
+                continue
+            if not isinstance(media_path, str) or not media_path:
+                invalid += 1
+                continue
+            at = ent.get("at")
+            if at is not None:
+                if isinstance(at, bool) or not isinstance(at, (int, float)):
+                    invalid += 1
+                    continue
+                if now - at > QUOTE_CACHE_TTL:
+                    continue  # expired reference: exemption released
+            paths.add(os.path.abspath(media_path))
+    # Download-done queue.
+    try:
+        with open(_dl_done_file()) as f:
+            done_entries = json.load(f)
+    except FileNotFoundError:
+        done_entries = []
+    except (OSError, ValueError):
+        raise _PruneAbort("download_done_corrupt")
+    if not isinstance(done_entries, list):
+        raise _PruneAbort("download_done_corrupt")
+    for ent in done_entries:
+        if isinstance(ent, dict) and isinstance(ent.get("media_path"), str):
+            paths.add(os.path.abspath(ent["media_path"]))
+    # Hook queues: a batch still waiting/processing owns its media.
+    state_dir = _hook_state_dir()
+    for name in ("ilink-pending.json", "ilink-processing.json"):
+        msgs, corrupt = _read_queue_file(os.path.join(state_dir, name))
+        if corrupt:
+            raise _PruneAbort("queue_corrupt")
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            for key in ("media_path", "quoted_media_path"):
+                if isinstance(m.get(key), str) and m[key]:
+                    paths.add(os.path.abspath(m[key]))
+    media_dir = os.path.abspath(MEDIA_DIR)
+    names = {os.path.basename(p) for p in paths
+             if os.path.dirname(p) == media_dir or not os.path.exists(p)}
+    return paths, names, invalid
+
+
+def _quote_referenced_media_paths():
+    """Back-compat wrapper: (paths, basenames), empty on abort."""
+    try:
+        paths, names, _invalid = _prune_reference_paths()
+        return paths, names
+    except _PruneAbort:
+        return set(), set()
+
+
+MEDIA_PRUNE_CAP_GRACE_SECS = 24 * 3600  # size-cap pass never deletes
+# media younger than this: a just-downloaded file may not have been
+# read or merged yet, however full the directory is.
 
 
 def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
                     max_total_bytes=MEDIA_PRUNE_MAX_TOTAL_BYTES,
                     dry_run=False):
     """Delete downloaded media older than max_age_days, then oldest-first
-    down to max_total_bytes. Files still referenced by the quote cache
-    are exempt from both passes. Prints PRUNE_OK (or PRUNE_DRY_RUN)
-    deleted=N freed=BYTES skipped=M. A single unreadable/unremovable
-    file is skipped, never fatal."""
+    down to max_total_bytes. Files still referenced by the quote cache,
+    the download-done queue, or a queued batch are exempt from both
+    passes; the size-cap pass also spares files younger than 24h and
+    reports over_cap when it cannot get under the cap. Only regular
+    files are considered (symlinks/directories count as skipped, and
+    freed bytes are never a symlink target's size). A corrupt
+    reference source aborts the whole prune (PRUNE_FAILED, exit 1,
+    nothing deleted). Prints PRUNE_OK (or PRUNE_DRY_RUN)
+    deleted=N freed=BYTES skipped=M invalid_refs=K over_cap=B."""
+    if max_age_days < 0 or max_total_bytes < 0:
+        print("usage: ilink.py prune-media [--max-age-days N>=1] "
+              "[--max-total-mb N>=1] [--dry-run]", file=sys.stderr)
+        return 2
     now = int(time.time())
     cutoff = now - max_age_days * 86400
-    ref_paths, ref_names = _quote_referenced_media_paths()
+    try:
+        ref_paths, ref_names, invalid_refs = _prune_reference_paths()
+    except _PruneAbort as e:
+        print(f"PRUNE_FAILED:{e} — reference data is corrupt, "
+              "nothing deleted")
+        return 1
     try:
         names = os.listdir(MEDIA_DIR)
     except FileNotFoundError:
-        print("PRUNE_OK deleted=0 freed=0 skipped=0")
+        print("PRUNE_OK deleted=0 freed=0 skipped=0 "
+              f"invalid_refs={invalid_refs} over_cap=0")
         return 0
     files = []
     skipped = 0
     for name in names:
         path = os.path.join(MEDIA_DIR, name)
         try:
-            st = os.stat(path)
+            st = os.lstat(path)
         except OSError:
             skipped += 1
             continue
-        if not os.path.isfile(path):
+        if not stat.S_ISREG(st.st_mode):
+            skipped += 1  # symlink / directory / other: never touched
             continue
         files.append({"path": path, "mtime": int(st.st_mtime),
                       "size": st.st_size})
@@ -1091,7 +1251,7 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
         for f in sorted(kept, key=lambda x: x["mtime"]):
             if total <= max_total_bytes:
                 break
-            if _exempt(f):
+            if _exempt(f) or now - f["mtime"] < MEDIA_PRUNE_CAP_GRACE_SECS:
                 continue
             if _try_remove(f):
                 deleted += 1
@@ -1099,10 +1259,11 @@ def cmd_prune_media(max_age_days=MEDIA_PRUNE_MAX_AGE_DAYS,
                 total -= f["size"]
             else:
                 skipped += 1
+    over_cap = max(0, total - max_total_bytes)
     print(f"{'PRUNE_DRY_RUN' if dry_run else 'PRUNE_OK'} "
-          f"deleted={deleted} freed={freed} skipped={skipped}")
+          f"deleted={deleted} freed={freed} skipped={skipped} "
+          f"invalid_refs={invalid_refs} over_cap={over_cap}")
     return 0
-
 
 # --- Version check ----------------------------------------------------------
 # A deployed bridge notifies its own owner when this project's own
@@ -4641,6 +4802,105 @@ def _queue_count(path):
     return len(data["msgs"]), False
 
 
+def _queue_oldest_wait(path, now):
+    """Age in seconds of the oldest queued entry, or None.
+
+    Uses each entry's queued_at when present and sane; entries from
+    before queued_at existed fall back to the queue file's mtime.
+    Counts and ages only — never ids or content."""
+    msgs, corrupt = _read_queue_file(path)
+    if corrupt or not msgs:
+        return None
+    stamps = []
+    for m in msgs:
+        if isinstance(m, dict):
+            q = m.get("queued_at")
+            if isinstance(q, int) and not isinstance(q, bool) \
+                    and 0 < q <= now + 300:
+                stamps.append(q)
+    if stamps:
+        return max(0, now - min(stamps))
+    try:
+        return max(0, now - int(os.stat(path).st_mtime))
+    except OSError:
+        return None
+
+
+def _download_summary():
+    """Desensitized download-retry counts for health/stats.
+
+    Counts by status plus corrupt task files and done-queue depth.
+    Never file names, ids, URLs or keys — a task file holds the raw
+    media item, so only its existence and status are reported."""
+    counts = {"active": 0, "awaiting_decision": 0, "done": 0,
+              "cancelled": 0, "other": 0, "corrupt": 0}
+    try:
+        names = os.listdir(_dl_tasks_dir())
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        task = _dl_load(name[:-5])
+        if not task:
+            counts["corrupt"] += 1
+        elif task.get("status") in counts:
+            counts[task["status"]] += 1
+        else:
+            counts["other"] += 1
+    done_n = 0
+    done_corrupt = False
+    try:
+        with open(_dl_done_file()) as f:
+            done_entries = json.load(f)
+        if isinstance(done_entries, list):
+            done_n = len(done_entries)
+        else:
+            done_corrupt = True
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        done_corrupt = True
+    return counts, done_n, done_corrupt
+
+
+def _download_summary_line():
+    counts, done_n, done_corrupt = _download_summary()
+    line = (f"downloads: active={counts['active']} "
+            f"awaiting={counts['awaiting_decision']} "
+            f"done={counts['done']} cancelled={counts['cancelled']} "
+            f"corrupt={counts['corrupt']} done_queue={done_n}")
+    if done_corrupt:
+        line += " done_queue=CORRUPT"
+    return line, counts, done_corrupt
+
+
+def _cryptography_status():
+    """(version_or_None, ok, detail): installed cryptography version,
+    whether it is inside the supported >=41,<52 range, and an
+    AES-ECB encrypt/decrypt round-trip self-check (media decryption
+    depends on exactly this path; importable-but-broken must fail)."""
+    try:
+        import cryptography
+        version = str(cryptography.__version__)
+    except Exception:
+        return None, False, "not installed (pip install -r requirements.txt)"
+    try:
+        major = int(version.split(".")[0])
+    except (ValueError, IndexError):
+        return version, False, f"{version} (unparseable version)"
+    if not 41 <= major < 52:
+        return version, False, f"{version} (outside supported >=41,<52)"
+    try:
+        key = bytes(range(16))
+        plain = b"ilink-preflight-aes-check"
+        if _aes_ecb_decrypt(_aes_ecb_encrypt(plain, key), key) != plain:
+            return version, False, f"{version} (AES round-trip mismatch)"
+    except Exception as e:
+        return version, False, f"{version} (AES self-check failed: {type(e).__name__})"
+    return version, True, f"{version} (AES round-trip OK)"
+
+
 # Shared-context snapshot freshness (design C6): health reports the
 # snapshot's version and age, and warns when it has not been refreshed
 # for over 12 hours — otherwise a silently dead generator is invisible.
@@ -4749,19 +5009,47 @@ def cmd_health(offline=False):
             f"pending queue is corrupt (unparseable JSON): {pend} — "
             "the hook quarantines it on its next run; inspect it there")
     elif pend_n > 0:
-        lines.append(f"queue: {pend_n} message(s) pending")
+        oldest = _queue_oldest_wait(pend, now)
+        lines.append(f"queue: {pend_n} message(s) pending"
+                     + (f", oldest waiting {_fmt_age(oldest)}"
+                        if oldest is not None else ""))
+        if oldest is not None and oldest > 600:
+            warnings.append(
+                f"oldest pending message has waited {_fmt_age(oldest)} "
+                "(worker may be stuck or down)")
     else:
         lines.append("queue: nothing pending")
     if os.path.exists(proc):
+        proc_n, proc_corrupt = _queue_count(proc)
         claimed_age = now - int(os.stat(proc).st_ctime)  # ctime = claim time
-        if claimed_age > 600:
+        if proc_corrupt:
+            warnings.append(
+                f"processing queue is corrupt (unparseable or "
+                f"wrong-shaped JSON): {proc} — inspect it there; "
+                "the hook will not merge or overwrite it")
+        elif claimed_age > 600:
             warnings.append(
                 f"processing claimed {_fmt_age(claimed_age)} ago, still not done "
-                "(worker may be stuck)")
+                f"({proc_n} message(s); worker may be stuck)")
         else:
-            lines.append(f"queue: processing in flight ({_fmt_age(claimed_age)})")
+            lines.append(f"queue: processing in flight "
+                         f"({proc_n} message(s), {_fmt_age(claimed_age)})")
     else:
         lines.append("queue: nothing processing")
+    dl_line, dl_counts, dl_done_corrupt = _download_summary_line()
+    lines.append(dl_line)
+    if dl_counts["corrupt"] or dl_done_corrupt:
+        warnings.append(
+            "download-retry state has corrupt file(s) "
+            f"(tasks={dl_counts['corrupt']}, "
+            f"done_queue={'corrupt' if dl_done_corrupt else 'ok'}) — "
+            "those downloads will not resume until inspected")
+    dep_version, dep_ok, dep_detail = _cryptography_status()
+    lines.append(f"dependencies: cryptography {dep_detail}")
+    if not dep_ok:
+        warnings.append(
+            "cryptography dependency problem: media decryption "
+            f"will fail ({dep_detail})")
 
     # Shared-context snapshot freshness (design C6): same state dir as
     # the queue above. A stale snapshot means the hourly generator has
@@ -5094,15 +5382,52 @@ def cmd_watchdog(max_age_mins=WATCHDOG_MAX_AGE_MINS):
     return 0
 
 
+def _append_archive_dedup(path, lines):
+    """Append lines to a month archive, skipping the part already
+    there. Rotation writes archives before replacing chatlog.md, so a
+    crash/failure between the two steps used to re-append the same
+    block on retry (duplicated history). If the archive already ends
+    with the whole block, append nothing; if it ends with a prefix of
+    the block (crash mid-append), append only the remainder. The
+    archive is forced 0600 either way."""
+    block = "".join(lines)
+    existing = ""
+    try:
+        with open(path) as f:
+            existing = f.read()
+    except FileNotFoundError:
+        pass
+    if existing.endswith(block):
+        remainder = ""
+    else:
+        remainder = block
+        # Longest prefix of block that is already the archive suffix.
+        tail = existing[-len(block):] if block else ""
+        for k in range(min(len(block), len(tail)), 0, -1):
+            if tail.endswith(block[:k]):
+                remainder = block[k:]
+                break
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        if remainder:
+            os.write(fd, remainder.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.chmod(path, 0o600)
+
+
 def cmd_rotate_chatlog():
     """Archive chatlog.md lines from past months into per-month files
     (chatlog-YYYY-MM.md), keeping current-month and undated lines in
-    place. Idempotent: a second run finds nothing old and prints
-    ROTATE_NOTHING. The worker reads the last 30 lines of chatlog.md,
-    which rotation never breaks — current-month lines stay, and
-    archives are named by month for manual lookup. A missing chatlog
-    is ROTATE_NOTHING, not an error. Exit 0 on success or nothing to
-    do, 1 only on a write failure."""
+    place. Idempotent and retry-safe: archives are appended with
+    suffix dedupe (a retry after a mid-rotation failure never
+    duplicates lines), archive and chatlog files are forced 0600,
+    and the chatlog rewrite goes through a unique tmp name. The
+    worker reads the last 30 lines of chatlog.md, which rotation
+    never breaks — current-month lines stay, and archives are named
+    by month for manual lookup. A missing chatlog is ROTATE_NOTHING,
+    not an error. Exit 0 on success or nothing to do, 1 only on a
+    write failure."""
     path = os.path.join(BRIDGE, "chatlog.md")
     try:
         with open(path) as f:
@@ -5125,13 +5450,17 @@ def cmd_rotate_chatlog():
         return 0
     try:
         for month, mls in sorted(archived.items()):
-            with open(os.path.join(BRIDGE, f"chatlog-{month}.md"),
-                      "a") as f:
-                f.writelines(mls)
-        tmp = path + ".tmp-rotate"
-        with open(tmp, "w") as f:
-            f.writelines(keep)
+            _append_archive_dedup(
+                os.path.join(BRIDGE, f"chatlog-{month}.md"), mls)
+        tmp = (f"{path}.tmp-rotate-{os.getpid()}-"
+               f"{random.randint(0, 0xFFFFFF):06x}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, "".join(keep).encode("utf-8"))
+        finally:
+            os.close(fd)
         os.replace(tmp, path)
+        os.chmod(path, 0o600)
     except OSError as e:
         print(f"ROTATE_FAILED:{type(e).__name__}")
         return 1
@@ -5139,7 +5468,6 @@ def cmd_rotate_chatlog():
     print(f"ROTATE_OK:archived {total} line(s) into "
           f"{len(archived)} month file(s)")
     return 0
-
 
 def _newest_backup(target):
     """Newest '<target>.bak-*' file by mtime, or None. Covers both
@@ -5317,12 +5645,32 @@ def cmd_stats():
             out.append("session: none")
     except Exception:
         out.append("session: unreadable")
-    pend_n, pend_corrupt = _queue_count(
-        os.path.join(_hook_state_dir(), "ilink-pending.json"))
+    pend_path = os.path.join(_hook_state_dir(), "ilink-pending.json")
+    pend_n, pend_corrupt = _queue_count(pend_path)
     if pend_corrupt:
         out.append("queue: pending CORRUPT (hook quarantines it)")
     else:
-        out.append(f"queue: {pend_n} pending")
+        oldest = _queue_oldest_wait(pend_path, int(time.time()))
+        out.append(f"queue: {pend_n} pending"
+                   + (f", oldest waiting {_fmt_age(oldest)}"
+                      if oldest is not None and pend_n else ""))
+    proc_path = os.path.join(_hook_state_dir(), "ilink-processing.json")
+    if os.path.exists(proc_path):
+        proc_n, proc_corrupt = _queue_count(proc_path)
+        out.append("queue: processing CORRUPT" if proc_corrupt
+                   else f"queue: {proc_n} processing")
+    else:
+        out.append("queue: 0 processing")
+    out.append(_download_summary_line()[0])
+    _dep_version, _dep_ok, dep_detail = _cryptography_status()
+    out.append(f"dependencies: cryptography {dep_detail}")
+    unknown_book, unknown_problem, _bad = _load_unknown_senders()
+    if unknown_problem:
+        out.append("unknown senders: CORRUPT")
+    else:
+        out.append("unknown senders: "
+                   f"{sum(1 for e in unknown_book.values() if e.get('status', 'pending') == 'pending')} "
+                   "awaiting approval")
     for line in out:
         print(line if line == "STATS" else f"STATS {line}")
     return 0
@@ -5330,8 +5678,9 @@ def cmd_stats():
 
 def cmd_preflight():
     """Pre-login environment check for first-time deployers: Python
-    version (>= 3.10), cryptography importable (media decryption
-    depends on it — a missing module once broke decryption silently),
+    version (>= 3.10), cryptography inside the supported >=41,<52
+    range with a passing AES round-trip (media decryption depends on
+    it — a missing module once broke decryption silently),
     network reachability to the iLink API host (any HTTP response at
     all, even an error status, proves network + TLS work), and data /
     media dir writability. No login needed, no state touched.
@@ -5347,12 +5696,8 @@ def cmd_preflight():
     else:
         _check("python", False,
                f"{'.'.join(map(str, sys.version_info[:3]))} < 3.10")
-    try:
-        import cryptography  # noqa: F401  (presence is the check)
-        _check("cryptography", True, "importable")
-    except ImportError:
-        _check("cryptography", False,
-               "not installed (pip install cryptography)")
+    _dep_version, dep_ok, dep_detail = _cryptography_status()
+    _check("cryptography", dep_ok, dep_detail)
     try:
         urllib.request.urlopen(BASE_URL, timeout=8)
         _check("network", True, "ilinkai reachable")
@@ -5467,6 +5812,11 @@ def main(argv):
         if not _need(argv, 3, "ilink.py download-worker <task_id>"):
             return 2
         return cmd_download_worker(argv[2])
+    if cmd == "queue-merge-processing":
+        if not _need(argv, 4, "ilink.py queue-merge-processing "
+                              "<pending_path> <processing_path>"):
+            return 2
+        return cmd_queue_merge_processing(argv[2], argv[3])
     if cmd == "download-done-merge":
         if not _need(argv, 3, "ilink.py download-done-merge <pending_path>"):
             return 2
@@ -5506,23 +5856,38 @@ def main(argv):
     if cmd == "preflight":
         return cmd_preflight()
     if cmd == "prune-media":
-        dry_run = "--dry-run" in argv
+        # Strict parsing: this command deletes files, so an unknown
+        # flag, a missing value, or an out-of-range number must be a
+        # usage error (exit 2, nothing deleted), never a silent
+        # fall-back to defaults.
+        usage = ("ilink.py prune-media [--max-age-days N>=1] "
+                 "[--max-total-mb N>=1] [--dry-run]")
+        dry_run = False
         age = MEDIA_PRUNE_MAX_AGE_DAYS
         total_mb = MEDIA_PRUNE_MAX_TOTAL_BYTES // (1024 * 1024)
-        args = [a for a in argv[2:] if a != "--dry-run"]
-        for i, a in enumerate(args):
-            if a == "--max-age-days" and i + 1 < len(args):
-                parsed = _int_arg(args[i + 1],
-                                  "ilink.py prune-media [--max-age-days N]")
-                if parsed is None:
+        args = argv[2:]
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "--dry-run":
+                dry_run = True
+                i += 1
+            elif arg in ("--max-age-days", "--max-total-mb"):
+                if i + 1 >= len(args):
+                    print(f"usage: {usage}", file=sys.stderr)
                     return 2
-                age = parsed
-            if a == "--max-total-mb" and i + 1 < len(args):
-                parsed = _int_arg(args[i + 1],
-                                  "ilink.py prune-media [--max-total-mb N]")
-                if parsed is None:
+                parsed = _int_arg(args[i + 1], usage)
+                if parsed is None or parsed < 1:
+                    print(f"usage: {usage}", file=sys.stderr)
                     return 2
-                total_mb = parsed
+                if arg == "--max-age-days":
+                    age = parsed
+                else:
+                    total_mb = parsed
+                i += 2
+            else:
+                print(f"usage: {usage}", file=sys.stderr)
+                return 2
         return cmd_prune_media(age, total_mb * 1024 * 1024, dry_run)
     if cmd == "version-check":
         return cmd_version_check(notify="--notify" in argv)

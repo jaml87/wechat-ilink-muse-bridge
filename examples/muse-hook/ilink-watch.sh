@@ -11,7 +11,10 @@
 #   - 轮询连续失败：满 10 分钟才报（防抖动误报），之后每小时复报一次
 #   - 恢复：曾告警过的异常恢复正常后 wake 一次 recovered（报好不只报坏）；
 #     短暂抖动未告警的静默清除状态
-#   - worker 卡住：processing 超 10 分钟被回收时记 stuck 起点，积压超 10 分钟
+#   - worker 卡住：processing 超 10 分钟被回收/合并时记 stuck 起点，积压超 10 分钟
+#   - 认领防覆盖：processing 新鲜（<=10 分钟）时不 wake 新 pending，避免第二个
+#     worker 认领时覆盖正在处理的那批；processing 过期且 pending 非空时由
+#     ilink.py queue-merge-processing 按 message_id 去重前置合并后再 wake
 #     随 pending 的 wake 带 stuck_alert（每小时至多一次）
 # 可靠性补强：
 #   - 单实例锁（flock）：重叠触发时后到的实例安静退出，防两个实例在
@@ -160,6 +163,15 @@ warm_alive() {
   [ $((NOW - hb)) -le 45 ] && [ "$until_n" -gt "$NOW" ]
 }
 
+# processing 新鲜 = 有 worker 正在处理一批（认领 ctime 在 10 分钟内）。
+# 此时 pending 里再有新批次也不能 wake 第二个 worker：它认领时会覆盖
+# processing 里那批的队列副本。处理中的 worker 发送前会复查 pending
+# 并合并；若已过复查点，回复后 warm-wait 会看到 pending，或 processing
+# 消失后下一轮正常 wake——不会卡死。
+processing_fresh() {
+  [ -f "$PROC" ] && [ -z "$(find "$PROC" -cmin +10 2>/dev/null || true)" ]
+}
+
 # 告警状态读写（jq，原子写；dry-run 不写状态，保持纯净）
 astate() { jq -r ".$1 // 0" "$ALERT" 2>/dev/null || echo 0; }
 aset() {
@@ -186,14 +198,14 @@ if [ "$vc_last" -eq 0 ] || [ $((NOW - vc_last)) -ge 3600 ]; then
   fi
 fi
 
-# 崩溃恢复：上一个 worker 超过 10 分钟没处理完，把消息退回 pending
-# 崩溃恢复：上一个 worker 超过 10 分钟没处理完，把消息退回 pending
+# 崩溃恢复：上一个 worker 超过 10 分钟没处理完，把消息退回 pending。
 # 注意：必须用 -cmin（inode 变更时间）而非 -mmin（内容修改时间）：
-# worker 用 mv 认领队列时 mtime 保留为消息落盘时间，若消息在 pending 里
-# 积压超过 10 分钟，认领瞬间就会被误判过期、打回 pending 形成乒乓循环。
-# mv 会刷新 ctime，ctime 才是真正的“被认领时间”。
-# 待处理队列里还有批次时不回收：先处理排队中的（它更新），卡住的下一轮再说。
-# 否则 mv 会覆盖掉尚未处理的新批次——覆盖即永久丢失。
+# worker 认领队列（ln+rm）时 mtime 保留为消息落盘时间，若消息在 pending
+# 里积压超过 10 分钟，认领瞬间就会被误判过期、打回 pending 形成乒乓循环。
+# 认领会刷新 ctime，ctime 才是真正的“被认领时间”。
+# pending 为空时直接 mv 回收；pending 非空时绝不能 mv 覆盖（覆盖即永久
+# 丢失），改由 ilink.py queue-merge-processing 把 processing 的消息按
+# message_id 去重前置并入 pending（原子写、任一文件损坏则不动并告警）。
 # 后台下载重试完成队列（r3-p6）：把 download_done.json 里的合成条目
 # 并入 pending 再走下面的唤醒逻辑，worker 才能及时处理迟到的文件。
 # 合并在 ilink.py 内原子完成；pending 损坏时不动完成队列、下轮再试。
@@ -205,10 +217,25 @@ if [ "$DRY" != "1" ]; then
   fi
 fi
 pending_msgs=$(queue_count "$PENDING")
-if [ -f "$PROC" ] && [ "${pending_msgs:-0}" -eq 0 ] && [ -n "$(find "$PROC" -cmin +10 2>/dev/null || true)" ]; then
-  mv "$PROC" "$PENDING"
-  log "recovered stale processing file to pending"
-  # 卡住计时：能被回收说明这一轮处理至少已卡了 10 分钟，起点回拨 600 秒
+if [ -f "$PROC" ] && [ -n "$(find "$PROC" -cmin +10 2>/dev/null || true)" ]; then
+  if [ "${pending_msgs:-0}" -eq 0 ]; then
+    mv "$PROC" "$PENDING"
+    log "recovered stale processing file to pending"
+  elif [ "$DRY" != "1" ]; then
+    merged=$(ILINK_DATA_DIR="$BRIDGE" python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" queue-merge-processing "$PENDING" "$PROC" 2>/dev/null || echo -1)
+    case "$merged" in
+      ''|*[!0-9-]*) merged=-1 ;;
+    esac
+    if [ "$merged" -ge 0 ] 2>/dev/null; then
+      log "merged $merged stale processing message(s) into pending"
+    else
+      # 任一队列损坏：不动任何文件，记日志 + 卡住计时，下面照常 wake
+      # pending 带 stuck_alert，让人来处理现场。
+      log_line "PROCESSING_MERGE_FAILED: stale processing not merged (corrupt queue?), left in place"
+      log "PROCESSING_MERGE_FAILED: stale processing left in place"
+    fi
+  fi
+  # 卡住计时：能被回收/合并说明这一轮处理至少已卡了 10 分钟，起点回拨 600 秒
   if [ "$(astate stuck_since)" -eq 0 ]; then
     aset stuck_since $((NOW - 600))
   fi
@@ -219,11 +246,19 @@ if [ -s "$PENDING" ]; then
   cnt=$(queue_count "$PENDING")
   if [ "$cnt" -gt 0 ] 2>/dev/null; then
     log "pending $cnt messages waiting"
-    # Leftover batches also light the typing indicator immediately (owner only)
-    owner=$(jq -r '.owner_id // empty' "$BRIDGE/owner.json" 2>/dev/null || true)
-    sender=$(jq -r '.msgs[0].from_user_id // empty' "$PENDING" 2>/dev/null || true)
-    if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
-      python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
+    # Leftover batches also light the typing indicator (owner only),
+    # throttled to once per 30s and capped at 3s: this branch runs
+    # every hook round while a batch waits, and a slow typing call
+    # must never delay the wake behind it.
+    typing_last=$(astate typing_leftover_last)
+    case "$typing_last" in ''|*[!0-9]*) typing_last=0 ;; esac
+    if [ $((NOW - typing_last)) -ge 30 ]; then
+      owner=$(jq -r '.owner_id // empty' "$BRIDGE/owner.json" 2>/dev/null || true)
+      sender=$(jq -r '.msgs[0].from_user_id // empty' "$PENDING" 2>/dev/null || true)
+      if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
+        aset typing_leftover_last "$NOW"
+        timeout 3 python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
+      fi
     fi
     # 卡住告警：积压起点距今 >=10 分钟且距上次告警 >=1 小时，随 wake 带出
     extra=""
@@ -234,7 +269,11 @@ if [ -s "$PENDING" ]; then
       aset stuck_last "$NOW"
       extra=",\"stuck_alert\":true,\"stuck_minutes\":$(( (NOW - stuck_since) / 60 ))"
     fi
-    if warm_alive; then
+    if processing_fresh; then
+      # 有 worker 正在处理上一批：不 wake 第二个，免得认领覆盖。
+      log "processing in flight, $cnt pending left to current worker"
+      silent "processing in flight"
+    elif warm_alive; then
       log "warm worker on duty, $cnt pending left to it"
       silent "warm worker on duty"
     else
@@ -365,14 +404,19 @@ else
         owner=$(jq -r '.owner_id // empty' "$BRIDGE/owner.json" 2>/dev/null || true)
         sender=$(printf '%s' "$out" | jq -r '.msgs[0].from_user_id // empty' 2>/dev/null || true)
         if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
-          python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
+          timeout 3 python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
         fi
         do_commit
         rec_extra=""
         if [ -n "$recovered" ]; then rec_extra=",\"recovered\":$recovered"; fi
-        if [ -z "$recovered" ] && warm_alive; then
+        if [ -z "$recovered" ] && processing_fresh; then
+          # 正在处理的 worker 发送前复查或 warm-wait 时会吃掉这批；
+          # 不 wake 第二个 worker，免得认领覆盖 processing。
+          log "processing in flight, batch left to current worker"
+          silent "processing in flight"
+        elif [ -z "$recovered" ] && warm_alive; then
           # 守候中的 worker 会在数秒内自己认领；带 recovered 时照常 wake，
-          # 免得恢复通知被吞掉（双 worker 靠 mv 原子认领仲裁，不重复处理）
+          # 免得恢复通知被吞掉（双 worker 靠 ln 防覆盖认领仲裁）
           log "warm worker on duty, batch left to it"
           silent "warm worker on duty"
         else

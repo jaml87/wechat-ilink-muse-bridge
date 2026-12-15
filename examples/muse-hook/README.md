@@ -17,7 +17,7 @@
              有新消息 │  先落盘，再 wake
                       ▼
         ilink-pending.json          ← 待处理队列（原子写入，断电不丢）
-                      │  worker 用 mv 原子认领 → ilink-processing.json
+                      │  worker 用 ln 防覆盖认领 → ilink-processing.json
                       ▼
               worker                ← 发送前复查队列、合并连发，只回一条；
                                       超过 10 分钟没处理完的批次会被
@@ -28,8 +28,12 @@
 
 - **不丢消息**：hook 脚本先把消息落盘再唤醒 worker。worker 崩溃/超时，
   消息还在队列里，下一轮脚本会再次唤醒。
-- **不重复回复**：认领用 `mv`（原子操作），多个重复唤醒里只有一个
-  能拿到队列，其余安静退出。认领后立即 `touch` processing 文件、
+- **不重复回复**：认领用 `ln pending processing && rm pending`（硬链接
+  在目标已存在时失败），多个重复唤醒里只有一个能拿到队列，其余安静
+  退出；更重要的是它绝不会覆盖一个正在处理的批次——旧的 `mv` 认领
+  在 processing 已有批次时会把那批的队列副本冲掉。processing 新鲜
+  （≤10 分钟）时脚本也不 wake 新 pending，过期则先把 processing 按
+  message_id 去重合并回 pending 再 wake。认领后立即 `touch` processing 文件、
   处理期间约每 60 秒再 touch 一次续租：脚本按文件 ctime 超 10 分钟
   回收，活着但慢的 worker 停 touch 也会被误判死亡、批次被重新唤醒
   导致双 worker 各回一遍。
@@ -45,11 +49,11 @@
 - **"正在输入"秒亮**：消息落盘那一刻，脚本核对发信人是主人后立即点亮
   typing 指示，不等 worker 冷启动；worker 侧的点亮只作续期。
 - **回复后守候（连聊免冷启动）**：worker 回复完不立刻退出，而是运行
-  `ilink-warm-wait.sh` 守候（默认空闲 180 秒、连聊总上限 1800 秒）：它
+  `ilink-warm-wait.sh` 守候（默认空闲 900 秒、连聊总上限 3600 秒）：它
   维护热态标记 `ilink-warm.json`（心跳），守候期内新消息由它第一时间
   发现、worker 跳过上下文重读直接回复；脚本侧看到心跳新鲜的标记就不
   再重复 wake。标记心跳过期（worker 已死）脚本自动恢复正常 wake，
-  自愈。空闲满 180 秒无人说话，worker 才安静退出。
+  自愈。空闲满 900 秒（15 分钟）无人说话，worker 才安静退出。
 - **token 过期只通知一次**：脚本发现 `TOKEN_EXPIRED` 时创建
   `rescan_notified` 标记并唤醒 worker 通知用户重扫；标记在就不再打扰。
 - **告警闭环**（`alert-state.json` 状态机）：过期超过 1 小时每小时复报
@@ -61,8 +65,8 @@
 - **交付语义：至少一次（at-least-once）**。poll 是两段式的：`ilink.py
   poll` 只拉取、不推进游标不记去重 ID；脚本把批次原子落盘后才调
   `ilink.py commit` 提交。任何一步崩溃，消息都会在下一轮被重新拉到
-  ——可能重复回复，但绝不静默丢失。配套的防线：超时回收只在待处理
-  队列为空时进行（不会覆盖新批次）；poll 输出为空/非法 JSON 一律按
+  ——可能重复回复，但绝不静默丢失。配套的防线：超时回收在待处理队列
+  非空时改为去重合并（不会覆盖新批次）；poll 输出为空/非法 JSON 一律按
   轮询故障处理（进程硬崩溃也会进告警状态机，而不是被当成"没有新
   消息"）。
 

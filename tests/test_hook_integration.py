@@ -10,6 +10,9 @@ ilink.py, pinning the two-phase poll contract end to end:
   * a failing commit leaves the queue intact (never lost, never
     overwritten — the batch will simply be re-fetched next round)
   * stale-claim recycling never overwrites a non-empty pending queue
+    (it merges, deduped, processing first)
+  * a fresh processing batch suppresses the pending wake (no second
+    worker may claim over the batch being handled)
   * a hard crash (empty poll output) is a poll failure, not silence
   * a corrupt pending queue is quarantined (PENDING_CORRUPT), never
     silently treated as empty; a valid empty one stays quiet
@@ -57,6 +60,29 @@ if len(sys.argv) > 1 and sys.argv[1] == "poll":
         else os.environ.get("FAKE_OUT", "")
     if out:
         print(out)
+elif len(sys.argv) > 1 and sys.argv[1] == "download-done-merge":
+    print(0)
+elif len(sys.argv) > 1 and sys.argv[1] == "typing":
+    pass
+elif len(sys.argv) > 1 and sys.argv[1] == "queue-merge-processing":
+    pend_path, proc_path = sys.argv[2], sys.argv[3]
+    try:
+        with open(proc_path) as f:
+            proc = json.load(f)
+        with open(pend_path) as f:
+            pend = json.load(f)
+        assert isinstance(proc.get("msgs"), list)
+        assert isinstance(pend.get("msgs"), list)
+    except Exception:
+        print(-1)
+        sys.exit(0)
+    have = {str(m.get("message_id")) for m in pend["msgs"]}
+    merged = [m for m in proc["msgs"]
+              if str(m.get("message_id")) not in have]
+    with open(pend_path, "w") as f:
+        json.dump({"msgs": merged + pend["msgs"]}, f)
+    os.remove(proc_path)
+    print(len(merged))
 elif len(sys.argv) > 1 and sys.argv[1] == "commit":
     data = sys.stdin.read()
     if os.environ.get("FAKE_COMMIT_FAIL") or os.path.exists(FAIL_ONCE_FILE):
@@ -174,17 +200,39 @@ class HookIntegrationTest(unittest.TestCase):
         with open(os.path.join(self.bridge, "poll.log")) as f:
             self.assertIn("COMMIT_FAILED", f.read())
 
-    def test_recycling_never_overwrites_pending(self):
+    def test_recycling_merges_into_pending_never_overwrites(self):
         proc = os.path.join(self.state, "ilink-processing.json")
         with open(proc, "w") as f:
-            json.dump({"msgs": [{"message_id": 1}]}, f)
+            json.dump({"msgs": [{"message_id": 1}, {"message_id": 2}]}, f)
         subprocess.run(["touch", "-d", "15 minutes ago", proc], check=True)
         pend_path = os.path.join(self.state, "ilink-pending.json")
         with open(pend_path, "w") as f:
-            json.dump({"msgs": [{"message_id": 2}]}, f)
-        self.run_hook(EMPTY)
-        self.assertEqual(self.pending(), {"msgs": [{"message_id": 2}]})
-        self.assertTrue(os.path.exists(proc))  # deferred, not moved
+            json.dump({"msgs": [{"message_id": 2}, {"message_id": 3}]}, f)
+        calls = self.run_hook(EMPTY)
+        # Stale processing merged ahead of pending, deduped by
+        # message_id (2 appears once), processing file consumed,
+        # and the merged batch wakes a worker.
+        self.assertEqual([m["message_id"] for m in self.pending()["msgs"]],
+                         [1, 2, 3])
+        self.assertFalse(os.path.exists(proc))
+        self.assertIn("WAKE pending_wechat_messages", calls)
+
+    def test_fresh_processing_suppresses_pending_wake(self):
+        proc = os.path.join(self.state, "ilink-processing.json")
+        with open(proc, "w") as f:
+            json.dump({"msgs": [{"message_id": 1}]}, f)
+        pend_path = os.path.join(self.state, "ilink-pending.json")
+        with open(pend_path, "w") as f:
+            json.dump({"msgs": [{"from_user_id": "owner1",
+                                  "message_id": 2}]}, f)
+        calls = self.run_hook(EMPTY)
+        # A worker is handling batch 1: no second wake may claim
+        # batch 2 over it. Both files stay exactly as they were.
+        self.assertNotIn("WAKE", calls)
+        self.assertIn("processing in flight", calls)
+        self.assertEqual(self.pending()["msgs"][0]["message_id"], 2)
+        with open(proc) as f:
+            self.assertEqual(json.load(f)["msgs"][0]["message_id"], 1)
 
     def test_crash_output_is_a_poll_failure(self):
         self.run_hook("")

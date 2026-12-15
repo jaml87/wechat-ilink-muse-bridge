@@ -20,17 +20,21 @@
 #                 since it started — exit (next message wakes fresh)
 #
 # Env: ILINK_HOOK_STATE_DIR (legacy alias ILINK_HOOK_STATE),
-#      ILINK_WARM_IDLE (default 180), ILINK_WARM_TOTAL (default 1800),
-#      ILINK_WARM_POLL (default 5).
+#      ILINK_WARM_IDLE (default 900 = 15 min), ILINK_WARM_TOTAL
+#      (default 3600 = 60 min), ILINK_WARM_POLL (default 1).
+# Defaults match the production deployment: a follow-up within
+# 15 minutes stays warm, continuous chat is capped at 60 minutes.
+# Pending is checked every second, but the marker heartbeat is only
+# rewritten every ~10s (the hook treats <=45s as fresh).
 set -uo pipefail
 umask 077
 
 STATE_DIR=${ILINK_HOOK_STATE_DIR:-${ILINK_HOOK_STATE:-$HOME/hooks/state}}
 WARM=$STATE_DIR/ilink-warm.json
 PENDING=$STATE_DIR/ilink-pending.json
-IDLE=${ILINK_WARM_IDLE:-180}
-TOTAL=${ILINK_WARM_TOTAL:-1800}
-POLL=${ILINK_WARM_POLL:-5}
+IDLE=${ILINK_WARM_IDLE:-900}
+TOTAL=${ILINK_WARM_TOTAL:-3600}
+POLL=${ILINK_WARM_POLL:-1}
 mkdir -p "$STATE_DIR"
 chmod 700 "$STATE_DIR" 2>/dev/null || true
 
@@ -56,6 +60,7 @@ write_marker() {
         > "$tmp" 2>/dev/null && chmod 600 "$tmp" 2>/dev/null && mv "$tmp" "$WARM" 2>/dev/null || true
 }
 write_marker
+last_write=$now_s
 
 while :; do
   n=$(date +%s)
@@ -73,6 +78,9 @@ while :; do
     if [ "$n" -ge "$cap" ]; then echo TOTAL_CAP; else echo IDLE_TIMEOUT; fi
     exit 0
   fi
-  write_marker
+  if [ $((n - last_write)) -ge 10 ]; then
+    write_marker
+    last_write=$n
+  fi
   sleep "$POLL"
 done
