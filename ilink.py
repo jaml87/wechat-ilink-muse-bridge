@@ -4094,6 +4094,7 @@ _SENSITIVE_SEND_BASENAMES = {
     "send_audit.jsonl", "seen_ids.json", "quote_cache.json",
     "delivery_pending.json", "bind_state.json", "token_stale.json",
     "subscribe_ask.json", "update_offer.json", "download_done.json",
+    "llm_history.json", "owner_baseline.json",
     ".env", "credentials", "credentials.json", "id_rsa", "id_ed25519",
     "id_ecdsa", "id_dsa", ".netrc", ".npmrc", ".pypirc",
 }
@@ -4129,6 +4130,10 @@ def _validate_send_file_path(path):
     base = os.path.basename(real).lower()
     if base in _SENSITIVE_SEND_BASENAMES or base.endswith(
             _SENSITIVE_SEND_SUFFIXES):
+        return "SEND_FILE_FORBIDDEN"
+    # History tmp files (llm_history.json.tmp-<pid>) hold the same
+    # recent conversation text as llm_history.json itself.
+    if base.startswith("llm_history.json.tmp"):
         return "SEND_FILE_FORBIDDEN"
     # Bridge state files, wherever the data dir currently points
     # (tests and deployments may reassign these globals).

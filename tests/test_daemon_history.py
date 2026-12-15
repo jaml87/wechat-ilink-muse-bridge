@@ -54,12 +54,12 @@ class DaemonHistoryTest(unittest.TestCase):
         if os.path.exists(daemon.HISTORY_FILE):
             os.remove(daemon.HISTORY_FILE)
         REQUESTS.clear()
-        self._orig = urllib.request.urlopen
-        urllib.request.urlopen = fake_urlopen
+        self._orig = daemon._llm_urlopen
+        daemon._llm_urlopen = fake_urlopen
         self.addCleanup(self._restore)
 
     def _restore(self):
-        urllib.request.urlopen = self._orig
+        daemon._llm_urlopen = self._orig
         daemon._history = None
 
     def test_history_is_persisted(self):
@@ -75,6 +75,7 @@ class DaemonHistoryTest(unittest.TestCase):
         daemon.llm_reply("u1", "我叫小明")
         # simulate a daemon restart: fresh in-memory state, same data dir
         importlib.reload(daemon)
+        daemon._llm_urlopen = fake_urlopen  # reload resets the stub
         daemon.DATA_DIR = DATA_DIR
         daemon.HISTORY_FILE = os.path.join(DATA_DIR, "llm_history.json")
         daemon.llm_reply("u1", "我叫什么")

@@ -46,7 +46,8 @@ Usage:
 Environment:
   MERGE_WINDOW   idle-gap seconds for burst collecting (default 25;
                  approximate, not a strict cap — see collect_burst)
-  ILINK_DATA_DIR data dir forwarded to ilink.py (default ./data)
+  ILINK_DATA_DIR data dir forwarded to ilink.py (default: data/ next
+                 to this script, same default as ilink.py)
   ILINK_HOOK_STATE_DIR
                  hook state dir holding ilink-driver.lock and
                  ilink-heartbeat (legacy ILINK_HOOK_STATE also honored;
@@ -68,6 +69,7 @@ import sys
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -355,12 +357,14 @@ def handle_burst(msgs, echo=False, llm=False):
         if not (echo or llm):
             continue
         ctx = items[-1]["context_token"]  # always reply with the latest ctx
-        if llm:
-            reply = llm_reply(user, " ".join(texts))
-        else:
-            reply = "收到：" + " ".join(texts)
-        _typing(user, "start")  # show "typing..." while the reply goes out
+        # Typing starts BEFORE composing (the LLM call is the long
+        # wait), and stops in the finally whatever happens.
+        _typing(user, "start")
         try:
+            if llm:
+                reply = llm_reply(user, " ".join(texts))
+            else:
+                reply = "收到：" + " ".join(texts)
             # The reply is keyed by this user's first message of the
             # burst, so a re-delivery after a skipped commit reuses the
             # ledger intent instead of sending twice. A nonzero exit
@@ -404,20 +408,40 @@ LLM_SYSTEM_PROMPT = os.environ.get(
     "LLM_SYSTEM_PROMPT", "你是一个微信聊天助手，回复简短、口语化，用中文。"
 )
 LLM_HISTORY = 10  # messages per user kept as context
-DATA_DIR = os.environ.get("ILINK_DATA_DIR", "./data")
+DATA_DIR = os.environ.get("ILINK_DATA_DIR") or os.path.join(HERE, "data")
 HISTORY_FILE = os.path.join(DATA_DIR, "llm_history.json")
 _history = None  # loaded lazily from HISTORY_FILE on first use
 
 
+def _valid_history_entry(entry):
+    return (isinstance(entry, dict)
+            and entry.get("role") in ("system", "user", "assistant")
+            and isinstance(entry.get("content"), str))
+
+
 def _load_history():
+    """Per-user history, shape-validated on load.
+
+    Valid JSON with the wrong shape (a user's history as a string,
+    entries without role/content) used to raise TypeError inside
+    llm_reply and poison the batch forever — the cursor never
+    advanced past it. Now invalid users/entries are dropped and the
+    rest kept; a wholly corrupt file still starts fresh."""
     global _history
     if _history is None:
         try:
             with open(HISTORY_FILE) as f:
                 data = json.load(f)
-            _history = data if isinstance(data, dict) else {}
         except Exception:
-            _history = {}  # missing or corrupt: start fresh, never crash
+            data = {}  # missing or corrupt: start fresh, never crash
+        _history = {}
+        if isinstance(data, dict):
+            for user, hist in data.items():
+                if not isinstance(hist, list):
+                    continue
+                cleaned = [e for e in hist if _valid_history_entry(e)]
+                if cleaned:
+                    _history[str(user)] = cleaned[-LLM_HISTORY:]
     return _history
 
 
@@ -425,8 +449,19 @@ def _save_history():
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         tmp = f"{HISTORY_FILE}.tmp-{os.getpid()}"
-        with open(tmp, "w") as f:
-            json.dump(_history, f, ensure_ascii=False)
+        # os.open with 0600 from the first byte: the tmp holds recent
+        # conversation text, so there must be no window where it sits
+        # at default permissions waiting for a chmod.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(_history, f, ensure_ascii=False)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
         os.chmod(tmp, 0o600)
         os.replace(tmp, HISTORY_FILE)
     except Exception as e:
@@ -436,15 +471,71 @@ def _save_history():
 LLM_MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 
 
+class _LLMRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never forward the Authorization header across hosts (or from
+    https down to http): a polluted endpoint or open redirect must
+    not be able to collect the user's API key. Same-host redirects
+    keep the header, so legitimate endpoint moves still work."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg,
+                                           headers, newurl)
+        if new_req is None:
+            return None
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(newurl)
+        if (new.hostname or "") != (old.hostname or "") \
+                or (old.scheme == "https" and new.scheme != "https"):
+            new_req.remove_header("Authorization")
+        return new_req
+
+
+def _llm_urlopen(req, timeout):
+    opener = urllib.request.build_opener(_LLMRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
+def llm_base_url_warning(base_url=None):
+    """Warning string when the LLM endpoint would receive the API key
+    and conversation over plain http to a non-local host, else None.
+    Localhost http (Ollama etc.) is fine and stays quiet."""
+    url = base_url if base_url is not None else LLM_BASE_URL
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return f"LLM_BASE_URL is not a parseable URL: {url}"
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "https" or host in ("localhost", "127.0.0.1",
+                                            "::1"):
+        return None
+    return (f"LLM_BASE_URL {url} is not https: the API key and "
+            "conversation will be sent in clear text. Use an https "
+            "endpoint (or a localhost one) unless you fully trust "
+            "this network path.")
+
+
+_warned_base_url = False
+
+
 def llm_reply(user, text):
     """Send one user turn to the LLM and return its reply text."""
     history = _load_history()
-    hist = history.setdefault(user, [])
+    hist = history.get(user)
+    if not isinstance(hist, list):
+        hist = []
+        history[user] = hist
+    hist = [e for e in hist if _valid_history_entry(e)]
     messages = (
         [{"role": "system", "content": LLM_SYSTEM_PROMPT}]
         + hist
         + [{"role": "user", "content": text}]
     )
+    global _warned_base_url
+    if not _warned_base_url:
+        _warned_base_url = True
+        warning = llm_base_url_warning()
+        if warning:
+            print(f"[llm] WARNING: {warning}", flush=True)
     req = urllib.request.Request(
         LLM_BASE_URL + "/chat/completions",
         data=json.dumps({"model": LLM_MODEL, "messages": messages}).encode(),
@@ -455,7 +546,7 @@ def llm_reply(user, text):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with _llm_urlopen(req, timeout=60) as resp:
             # Stream with a hard cap (r3-p1): a broken/hostile endpoint
             # must not exhaust memory with an unbounded body.
             chunks, total = [], 0
