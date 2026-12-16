@@ -1,7 +1,7 @@
 # wechat-ilink-muse-bridge
 
-[![CI](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/gfydfhcf/wechat-ilink-muse-bridge)](https://github.com/gfydfhcf/wechat-ilink-muse-bridge/releases)
+[![CI](https://github.com/jaml87/wechat-ilink-muse-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/jaml87/wechat-ilink-muse-bridge/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jaml87/wechat-ilink-muse-bridge)](https://github.com/jaml87/wechat-ilink-muse-bridge/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue.svg)
 
@@ -12,6 +12,9 @@
 基于腾讯官方 iLink / ClawBot 协议（`ilinkai.weixin.qq.com`），扫码授权后，
 你的助理就能在微信里实时收发消息：你发微信，它秒回；它也能
 主动给你推送提醒（快递、服务器告警、日程……），实现 App + 微信双通道。
+
+当前版本 **v2.0.0**，基于上游 1.3.2 加固演进、独立维护，不再跟随
+上游版本号；上游有好的改动会挑着借鉴。
 
 核心客户端 `ilink.py` 不依赖任何框架，单独拿走就是一个极简 iLink 客户端；
 仓库同时给出两种长轮询接法：独立 `daemon.py`，和生产在用的 hook 方案。
@@ -40,9 +43,10 @@
 
 部署时你仍需要在扫码和主人绑定步骤亲自操作。
 
-登录后它还会请你在 **10 分钟内给机器人发第一条消息**完成主人绑定：
-第一个发信的账号即成为 Owner，并会收到四条欢迎消息（含一条订阅更新提醒的提问）；超时没发，
-它会再次提醒你并重开绑定窗口。
+登录后还要完成主人绑定：绑定命令会给出一个一次性 6 位挑战码，
+在 **10 分钟内用微信把这个码发给机器人**，发对码的账号成为 Owner，
+并会收到四条欢迎消息（含一条订阅更新提醒的提问）。挑战码只在主聊天里
+转告，不要发到微信里问别人。超时没发，重新运行绑定命令换一个新码即可。
 
 部署完成后还有一个日常流程值得知道：**添加新发信人**。名单外的人
 （比如你自己的另一个微信号）给机器人发消息时不会被理会，但其 ID
@@ -89,7 +93,7 @@
   （文字、文件都行）：poll 保留服务端下发的引用关系，本地缓存 id→原文
   30 天/1 万条，机器人自发消息也进缓存；缓存建立之前的旧消息无法事后
   补（服务端没有按 id 取原文的接口）
-- **版本检查与更新提醒** — `version-check` 查上游最新 Release；主人可订阅
+- **版本检查与更新提醒** — `version-check` 查本仓库最新 Release；主人可订阅
   新版本提醒。安全加固包默认禁用远程自更新，必须由主人提供并审核新的
   加固 ZIP 后再部署，不允许通过微信消息触发代码替换。
 - **存活看门狗** — hook 每轮 touch 心跳，`ilink.py watchdog` 判 30 分钟
@@ -220,7 +224,7 @@ python3 ilink.py send-video <user_id> <ctx> <视频路径>   # 回复一个视�
 python3 ilink.py proactive-image <user_id> <图片路径>    # 主动推送图片
 python3 ilink.py proactive-file <user_id> <文件路径>     # 主动推送文件
 python3 ilink.py proactive-video <user_id> <视频路径>    # 主动推送视频
-python3 ilink.py version-check [--notify]              # 查上游最新 Release（--notify 只发已订阅主人）
+python3 ilink.py version-check [--notify]              # 查本仓库最新 Release（--notify 只发已订阅主人）
 python3 ilink.py subscribe <owner_id>                  # 开通更新提醒
 python3 ilink.py unsubscribe <owner_id>                # 取消更新提醒
 python3 ilink.py update-to <tag> [--hook-dir <dir>]    # 远程更新默认禁用（需显式环境变量 opt-in）
@@ -231,6 +235,9 @@ python3 ilink.py preflight                             # 登录前环境预检
 python3 ilink.py rotate-chatlog                        # 往月对话记录归档
 python3 ilink.py prune-media [--dry-run]               # 媒体保留清理（默认 30 天 + 500MB）
 python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
+python3 ilink.py unknown-senders list                  # 看待批名单（名单外发信人）
+python3 ilink.py unknown-senders reject <id>           # 把某人标为已拒绝，不再提醒
+python3 ilink.py owner-baseline                        # 主人名单改动后确认一次，health 不再警告
 ```
 
 数据目录默认 `./data/`，可用环境变量 `ILINK_DATA_DIR` 覆盖。
@@ -277,7 +284,7 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
   谁说有谁就是在用逆向协议（有封号风险）。
 - **出口网络要稳**：长轮询连接会被跨国链路偶发切断，客户端需退避重连
   （本仓库已处理，日志里 `POLL_ERROR` 是常客，不影响使用）。
-- **更新策略（安全加固版）**：可以检查上游版本并订阅提醒，但不能在
+- **更新策略（安全加固版）**：可以检查本仓库的新版本并订阅提醒，但不能在
   微信对话中自动安装更新。远程 `update-to` 默认关闭；请由主人提供
   单独审核过的安全加固 ZIP，通过可信渠道核对 SHA-256 后再更新。
 - **微信内斜杠命令：不做**：微信不像 Telegram，输入 / 不会弹出
