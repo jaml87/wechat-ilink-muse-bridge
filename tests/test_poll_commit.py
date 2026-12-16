@@ -161,6 +161,35 @@ class PollCommitTest(unittest.TestCase):
         self.assertEqual(self.session_cursor(), "BUF-2")
         self.assertEqual(ilink.load_seen(), ["4242"])
 
+    def test_empty_item_list_gets_placeholder_not_silent_drop(self):
+        # Owner message with an empty or missing item_list used to
+        # vanish: msgs empty, yet the id still entered the commit
+        # block, so the cursor advanced past a message nobody saw.
+        # Unknown item types get a placeholder; empty ones now do too.
+        for items in ([], None, ["not-a-dict"]):
+            msg = {"message_id": 9001, "message_type": 1,
+                   "from_user_id": "u1", "context_token": "ctx-1"}
+            if items is not None:
+                msg["item_list"] = items
+            ilink.api = lambda *a, **k: {"msgs": [msg],
+                                         "get_updates_buf": "BUF-9"}
+            out = run_poll()
+            self.assertEqual(len(out["msgs"]), 1, items)
+            self.assertEqual(out["msgs"][0]["kind"], "empty")
+            self.assertEqual(out["msgs"][0]["text"], "[空消息]")
+            self.assertEqual(out["commit"]["ids"], ["9001"])
+
+    def test_empty_item_list_from_stranger_stays_dropped(self):
+        # The placeholder is owner-only: a stranger's empty message
+        # must not wake the worker (allowlist runs first, as before).
+        msg = {"message_id": 9002, "message_type": 1,
+               "from_user_id": "stranger", "item_list": []}
+        ilink.api = lambda *a, **k: {"msgs": [msg],
+                                     "get_updates_buf": "BUF-9"}
+        out = run_poll()
+        self.assertEqual(out["msgs"], [])
+        self.assertEqual(out["commit"]["ids"], ["9002"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -375,6 +375,72 @@ class HookIntegrationTest(unittest.TestCase):
         with open(os.path.join(self.bridge, "cursor")) as f:
             self.assertEqual(f.read(), "B9")
 
+    def write_alert(self, fields):
+        import time
+        state = {"vc_last": int(time.time())}
+        state.update(fields)
+        with open(os.path.join(self.bridge, "alert-state.json"), "w") as f:
+            json.dump(state, f)
+
+    def test_poisoned_alert_state_does_not_kill_expiry_alert(self):
+        # exp_since/exp_last hand-edited into strings used to crash
+        # the TOKEN_EXPIRED branch (integer compare + set -u), with
+        # a fresh heartbeat hiding the death from the watchdog, and
+        # the poisoned fields were never cleaned up. astate now
+        # reads non-numeric values as 0, so the first-expiry alert
+        # fires and aset writes sane values back.
+        self.write_alert({"exp_since": "abc", "exp_last": "abc"})
+        calls = self.run_hook("TOKEN_EXPIRED")
+        self.assertIn("WAKE token_expired", calls)
+        with open(os.path.join(self.bridge, "alert-state.json")) as f:
+            state = json.load(f)
+        self.assertIsInstance(state["exp_since"], int)
+        self.assertGreater(state["exp_since"], 0)
+
+    def test_poisoned_alert_state_does_not_kill_poll_error_branch(self):
+        self.write_alert({"err_since": "abc", "err_last": 1.5})
+        calls = self.run_hook("POLL_ERROR:boom")
+        self.assertIn("SILENT poll error", calls)
+        with open(os.path.join(self.bridge, "alert-state.json")) as f:
+            state = json.load(f)
+        self.assertIsInstance(state["err_since"], int)
+        self.assertGreater(state["err_since"], 0)
+
+    def test_misshapen_commit_ledger_is_quarantined_not_stalled(self):
+        # A ledger that parses but has the wrong shape (ids not a
+        # list, cursor not a string) is rejected by commit every
+        # round; it must quarantine like a corrupt one and polling
+        # must resume the same round instead of stalling silently.
+        ledger = os.path.join(self.state, "ilink-commit-pending.json")
+        for content in ('{"cursor": "B2", "ids": "7"}',
+                        '{"cursor": 123, "ids": ["7"]}',
+                        '{"cursor": "B2", "ids": [true]}'):
+            with open(ledger, "w") as f:
+                f.write(content)
+            before = {n for n in os.listdir(self.state)
+                      if n.startswith("ilink-commit-pending.json.corrupt-")}
+            calls = self.run_hook(EMPTY)
+            self.assertFalse(os.path.exists(ledger),
+                             f"misshapen ledger survived: {content}")
+            after = {n for n in os.listdir(self.state)
+                     if n.startswith("ilink-commit-pending.json.corrupt-")}
+            self.assertEqual(len(after - before), 1, content)
+            self.assertIn("COMMIT_PENDING_CORRUPT", calls)
+            # Polling resumed: this round's own commit went through.
+            self.assertIn('COMMIT {"cursor":"B9","ids":[]}', calls)
+
+    def test_future_warm_heartbeat_does_not_suppress_wake(self):
+        # Heartbeat an hour in the future (clock stepped back after
+        # the worker died) used to count as a live warm worker and
+        # suppress wakes until `until` passed.
+        pend_path = os.path.join(self.state, "ilink-pending.json")
+        with open(pend_path, "w") as f:
+            json.dump({"msgs": [{"from_user_id": "owner1",
+                                  "message_id": 23}]}, f)
+        self.write_warm(heartbeat_age=-3600, until_offset=7200)
+        calls = self.run_hook()
+        self.assertIn("WAKE pending_wechat_messages", calls)
+
     def test_pending_wake_reports_real_message_count(self):
         # Regression (2026-10-22 review): the pending branch counted with
         # `jq 'length'`, which counts the queue object's KEYS (always 1),

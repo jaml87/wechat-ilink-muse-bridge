@@ -135,10 +135,24 @@ flush_commit_pending() {
   [ -f "$COMMIT_PENDING" ] || return 0
   [ "$DRY" = "1" ] && return 0
   local payload iso
-  if ! jq -e 'type == "object"' "$COMMIT_PENDING" >/dev/null 2>&1; then
-    iso="$COMMIT_PENDING.corrupt-$(date +%s)"
+  # Shape check aligned with cmd_commit's own rejection rules, not
+  # just "parses as an object": a ledger like {"ids": "7"} parses
+  # fine but commit rejects it deterministically every round, which
+  # used to stall polling silently forever (heartbeat stays fresh,
+  # so the watchdog sees nothing). Misshapen quarantines exactly
+  # like unparseable: commit validates before writing anything, so
+  # discarding the ledger loses nothing -- the batch is re-fetched.
+  if ! jq -e 'type == "object"
+      and ((has("ids") | not) or .ids == null or .ids == false
+           or ((.ids | type) == "array" and (.ids | length) <= 10000
+               and all(.ids[]; type == "string"
+                       or (type == "number" and . == floor))))
+      and ((has("cursor") | not) or .cursor == null
+           or (.cursor | type) == "string")' \
+      "$COMMIT_PENDING" >/dev/null 2>&1; then
+    iso="$COMMIT_PENDING.corrupt-$(date +%s)-$$"
     mv "$COMMIT_PENDING" "$iso" 2>/dev/null || rm -f "$COMMIT_PENDING"
-    log_line "COMMIT_PENDING_CORRUPT: $COMMIT_PENDING unparseable, quarantined as $iso; its batch will be re-fetched"
+    log_line "COMMIT_PENDING_CORRUPT: $COMMIT_PENDING unparseable or misshapen, quarantined as $iso; its batch will be re-fetched"
     log "COMMIT_PENDING_CORRUPT: quarantined $COMMIT_PENDING as $iso"
     return 0
   fi
@@ -164,7 +178,15 @@ warm_alive() {
   until_n=$(jq -r '.until // 0' "$WARM" 2>/dev/null || echo 0)
   case "$hb" in ''|*[!0-9]*) return 1 ;; esac
   case "$until_n" in ''|*[!0-9]*) return 1 ;; esac
-  [ $((NOW - hb)) -le 45 ] && [ "$until_n" -gt "$NOW" ]
+  # A heartbeat stamped in the future (clock stepped back after the
+  # worker died, or a hand-edited marker) is not a live worker:
+  # NOW-hb would be negative and pass the freshness test for as
+  # long as until stays ahead, suppressing every wake. Allow 5s
+  # of clock skew; beyond that the marker counts as dead and the
+  # normal wake resumes (a truly live worker just gets one extra
+  # wake, arbitrated by the atomic claim).
+  [ "$hb" -le $((NOW + 5)) ] && [ $((NOW - hb)) -le 45 ] \
+    && [ "$until_n" -gt "$NOW" ]
 }
 
 # processing 新鲜 = 有 worker 正在处理一批（认领 ctime 在 10 分钟内）。
@@ -177,7 +199,15 @@ processing_fresh() {
 }
 
 # 告警状态读写（jq，原子写；dry-run 不写状态，保持纯净）
-astate() { jq -r ".$1 // 0" "$ALERT" 2>/dev/null || echo 0; }
+# astate 只认纯数字：字段被手改/损坏成字符串、浮点、负数时一律回 0。
+# 否则整数比较与算术展开会在 set -u 下崩掉告警分支（心跳已 touch，
+# 看门狗还看不出来），且毒字段不被清理、每轮重复崩。回 0 后分支
+# 照常走，aset 随即把正常值写回，状态自愈。
+astate() {
+  local v
+  v=$(jq -r ".$1 // 0" "$ALERT" 2>/dev/null || echo 0)
+  case "$v" in ''|*[!0-9]*) echo 0 ;; *) echo "$v" ;; esac
+}
 aset() {
   [ "$DRY" = "1" ] && return 0
   local tmp="$ALERT.tmp.$$"

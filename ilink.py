@@ -4260,6 +4260,7 @@ def cmd_poll():
         cache_parts = []
         cache_kinds = []
         cache_media_path = None
+        entries_before = len(msgs)
         item_list = m.get("item_list")
         for item_index, item in enumerate(
                 item_list if isinstance(item_list, list) else []):
@@ -4406,6 +4407,16 @@ def cmd_poll():
                 if fragment:
                     entry["quoted_fragment"] = fragment
             msgs.append(entry)
+        if len(msgs) == entries_before:
+            # Owner message with an empty/missing item_list (or only
+            # malformed items): never drop silently. Unknown item
+            # types already get a placeholder; an empty message gets
+            # one too, so the worker at least sees something arrived
+            # before the commit step advances the cursor past it.
+            msgs.append({"from_user_id": from_id, "context_token": ctx,
+                         "kind": "empty", "text": "[空消息]",
+                         "message_id": m.get("message_id"),
+                         "queued_at": int(time.time())})
         if (cache_parts or cache_media_path) and m.get("message_id"):
             cache_entry = {"text": "\n".join(cache_parts),
                            "kind": cache_kinds[0] if cache_kinds else "text",
